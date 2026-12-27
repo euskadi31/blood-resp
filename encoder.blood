@@ -1,0 +1,231 @@
+namespace resp
+
+/// Writes values for one protocol version, as a Redis server does. In RESP2, which lacks most
+/// types, each one becomes what Redis sends to a RESP2 client: a map turns into a flat array, a
+/// boolean into 0 or 1, and a double, a big number or a verbatim string into a bulk string.
+///
+/// Text can't break the framing. A simple string holding CR or LF goes out as a bulk string, and
+/// an error as a bulk error, or in RESP2 with spaces in their place.
+///
+/// After a header such as [[resp.Encoder.array]], write exactly the parts it announced.
+pub struct Encoder {
+    priv out: std.bytes.Bytes,
+    priv protocol: Protocol,
+}
+
+pub fn Encoder.new(protocol: Protocol) -> Encoder {
+    Encoder { out: std.bytes.Bytes.new(), protocol }
+}
+
+pub fn Encoder.protocol(e: Encoder) -> Protocol { e.protocol }
+
+/// Switches versions, as a server does right before it answers `HELLO`.
+pub fn Encoder.set_protocol(mut e: Encoder, protocol: Protocol) { e.protocol = protocol }
+
+/// Everything written since the last [[resp.Encoder.clear]].
+pub fn Encoder.view_of(e: Encoder) -> [u8] { e.out.view_of() }
+
+/// Forgets what was written and keeps the memory, for the next batch.
+pub fn Encoder.clear(mut e: Encoder) { e.out.clear() }
+
+pub fn Encoder.into_vec(move e: Encoder) -> Vec<u8> {
+    let Encoder { out, .. } = move e
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn Encoder.simple(mut e: Encoder, text: [u8]) {
+    if find_line_end(text, 0) < text.len() { push_payload(mut e.out, '$', text) } else { push_line(mut e.out, '+', text) }
+}
+
+/// An error. By convention its first word is a code in upper case, such as `ERR`.
+pub fn Encoder.error(mut e: Encoder, text: [u8]) {
+    if find_line_end(text, 0) == text.len() { push_line(mut e.out, '-', text); return }
+    if e.protocol == .Resp3 { push_payload(mut e.out, '!', text); return }
+    e.out.push_byte('-')
+    for b in text { e.out.push_byte(if b == CR || b == LF { ' ' } else { b }) }
+    push_crlf(mut e.out)
+}
+
+@inline
+pub fn Encoder.integer(mut e: Encoder, value: i64) {
+    e.out.push_byte(':')
+    e.out.push_i64(value)
+    push_crlf(mut e.out)
+}
+
+@inline
+pub fn Encoder.bulk(mut e: Encoder, data: [u8]) { push_payload(mut e.out, '$', data) }
+
+/// The null that stands for a missing string.
+pub fn Encoder.null(mut e: Encoder) {
+    e.out.push_str(if e.protocol == .Resp3 { "_\r\n" } else { "$-1\r\n" })
+}
+
+/// The null that stands for a missing array. RESP3 has just one null, so there it is the same.
+pub fn Encoder.null_array(mut e: Encoder) {
+    e.out.push_str(if e.protocol == .Resp3 { "_\r\n" } else { "*-1\r\n" })
+}
+
+pub fn Encoder.bool(mut e: Encoder, value: bool) {
+    e.out.push_str(match (e.protocol, value) {
+        (.Resp3, true) => "#t\r\n",
+        (.Resp3, false) => "#f\r\n",
+        (.Resp2, true) => ":1\r\n",
+        (.Resp2, false) => ":0\r\n",
+    })
+}
+
+/// The shortest text that reads back as exactly `value`.
+pub fn Encoder.double(mut e: Encoder, value: f64) {
+    let text: str = double_text(value)
+    if e.protocol == .Resp3 { push_line(mut e.out, ',', text) } else { push_payload(mut e.out, '$', text) }
+}
+
+/// Decimal digits after an optional sign. Anything else goes out as a bulk string.
+pub fn Encoder.big_number(mut e: Encoder, digits: [u8]) {
+    if e.protocol == .Resp3 && is_big_number(digits) {
+        push_line(mut e.out, '(', digits)
+    } else {
+        push_payload(mut e.out, '$', digits)
+    }
+}
+
+/// An error that may hold any bytes. RESP2 gets a simple error.
+pub fn Encoder.bulk_error(mut e: Encoder, text: [u8]) {
+    if e.protocol == .Resp3 { push_payload(mut e.out, '!', text) } else { e.error(text) }
+}
+
+/// Text to show as is. The usual formats are `b"txt"` and `b"mkd"`.
+pub fn Encoder.verbatim(mut e: Encoder, format: [u8; 3], text: [u8]) {
+    if e.protocol == .Resp2 { push_payload(mut e.out, '$', text); return }
+    push_header(mut e.out, '=', text.len() + 4)
+    e.out.push_bytes(format)
+    e.out.push_byte(':')
+    e.out.push_bytes(text)
+    push_crlf(mut e.out)
+}
+
+/// The header of an array: `len` values follow.
+@inline
+pub fn Encoder.array(mut e: Encoder, len: u64) { push_header(mut e.out, '*', len) }
+
+/// The header of a set: `len` values follow.
+pub fn Encoder.set(mut e: Encoder, len: u64) {
+    push_header(mut e.out, if e.protocol == .Resp3 { '~' } else { '*' }, len)
+}
+
+/// The header of a push: `len` values follow, and the first names the kind of push. Only write
+/// one between replies.
+pub fn Encoder.push(mut e: Encoder, len: u64) {
+    push_header(mut e.out, if e.protocol == .Resp3 { '>' } else { '*' }, len)
+}
+
+/// The header of a map: `len` keys follow, each with its value.
+pub fn Encoder.map(mut e: Encoder, len: u64) {
+    if e.protocol == .Resp3 { push_header(mut e.out, '%', len) } else { push_header(mut e.out, '*', len * 2) }
+}
+
+/// The header of an attribute: `len` keys and values follow, then the value they describe.
+/// RESP2 has no attributes: this writes nothing there and returns `false`, and the caller must
+/// skip the keys and values too.
+pub fn Encoder.attribute(mut e: Encoder, len: u64) -> bool {
+    if e.protocol == .Resp2 { return false }
+    push_header(mut e.out, '|', len)
+    true
+}
+
+/// Opens a string of unknown length, for [[resp.Encoder.chunk]]s up to [[resp.Encoder.end_bulk]].
+pub fn Encoder.stream_bulk(mut e: Encoder) requires e.protocol == .Resp3 { e.out.push_str("$?\r\n") }
+
+/// A piece of a streamed string. An empty one writes nothing, since it would end the string.
+pub fn Encoder.chunk(mut e: Encoder, data: [u8]) requires e.protocol == .Resp3 {
+    if data.len() > 0 { push_payload(mut e.out, ';', data) }
+}
+
+pub fn Encoder.end_bulk(mut e: Encoder) requires e.protocol == .Resp3 { e.out.push_str(";0\r\n") }
+
+/// Opens an array of unknown length: values follow, up to [[resp.Encoder.end]].
+pub fn Encoder.stream_array(mut e: Encoder) requires e.protocol == .Resp3 { e.out.push_str("*?\r\n") }
+
+pub fn Encoder.stream_set(mut e: Encoder) requires e.protocol == .Resp3 { e.out.push_str("~?\r\n") }
+
+/// Opens a map of unknown length: keys with their values follow, up to [[resp.Encoder.end]].
+pub fn Encoder.stream_map(mut e: Encoder) requires e.protocol == .Resp3 { e.out.push_str("%?\r\n") }
+
+/// Closes a streamed array, set or map.
+pub fn Encoder.end(mut e: Encoder) requires e.protocol == .Resp3 { e.out.push_str(".\r\n") }
+
+/// Writes a whole value. RESP2 drops its attributes.
+pub fn Encoder.value(mut e: Encoder, v: Value) {
+    match v {
+        .Bulk { data } => e.bulk(data),
+        .Integer { value } => e.integer(value),
+        .Simple { text } => e.simple(text),
+        .Error { text } => e.error(text),
+        .Null | .NullBulk => e.null(),
+        .NullArray => e.null_array(),
+        .Bool { value } => e.bool(value),
+        .Double { value } => e.double(value),
+        .BigNumber { digits } => e.big_number(digits),
+        .BulkError { text } => e.bulk_error(text),
+        .Verbatim { data } => {
+            if data.len() >= 4 && data[3] == ':' {
+                e.verbatim([data[0], data[1], data[2]], data[4..])
+            } else {
+                e.bulk(data)
+            }
+        },
+        .Array { items } => { e.array(items.len()); for item in items { e.value(item) } },
+        .Set { items } => { e.set(items.len()); for item in items { e.value(item) } },
+        .Push { items } => { e.push(items.len()); for item in items { e.value(item) } },
+        .Map { entries } => { e.map(entries.len()); e.entries(entries) },
+        .Attributed { attributes, value } => {
+            if e.attribute(attributes.len()) { e.entries(attributes) }
+            e.value(value)
+        },
+    }
+}
+
+priv fn Encoder.entries(mut e: Encoder, entries: [Entry]) {
+    for entry in entries {
+        e.value(entry.key)
+        e.value(entry.value)
+    }
+}
+
+/// The bytes of `v` in `protocol`.
+pub fn encode(v: Value, protocol: Protocol) -> Vec<u8> {
+    let e = Encoder.new(protocol)
+    e.value(v)
+    Encoder.into_vec(move e)
+}
+
+@inline
+priv fn push_crlf(mut out: std.bytes.Bytes) { out.push_bytes(b"\r\n") }
+
+@inline
+priv fn push_header(mut out: std.bytes.Bytes, first: u8, len: u64) {
+    out.push_byte(first)
+    out.push_u64(len)
+    push_crlf(mut out)
+}
+
+@inline
+priv fn push_payload(mut out: std.bytes.Bytes, first: u8, data: [u8]) {
+    push_header(mut out, first, data.len())
+    out.push_bytes(data)
+    push_crlf(mut out)
+}
+
+priv fn push_line(mut out: std.bytes.Bytes, first: u8, text: [u8]) {
+    out.push_byte(first)
+    out.push_bytes(text)
+    push_crlf(mut out)
+}
+
+priv fn double_text(value: f64) -> str {
+    if std.f64.is_nan(value) { return "nan" }
+    let text: str = ""
+    std.text.push_f64_shortest_compact(mut text, value)
+    text
+}

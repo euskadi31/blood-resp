@@ -1,0 +1,164 @@
+/// Checks the package against a real Redis: every reply type, in both protocol versions.
+/// `live/run.sh` starts a server and runs this.
+namespace resp_live
+
+/// A blocking connection, which is all it takes to use the package over a socket.
+linear struct Client {
+    fd: std.os.Fd,
+    decoder: resp.Decoder,
+    /// Pushes that arrived among the replies.
+    pushes: Vec<resp.Value>,
+}
+
+@derive(Copy)
+struct Closed {}
+
+fn Client.connect(port: u16) -> Client needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    Client {
+        fd: std.sys.Net.connect(addr, .None)?,
+        decoder: resp.Decoder.new(),
+        pushes: [],
+    }
+}
+
+fn Client.close(move c: Client) needs { std.sys.Net } {
+    let Client { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn Client.send(c: Client, args: [view str]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    resp.push_command(mut out, args)
+    std.sys.Net.send(c.fd, out)?
+}
+
+fn receive(fd: std.os.Fd, mut decoder: resp.Decoder) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    decoder.feed_with { buffer => std.sys.Net.recv(fd, mut buffer)? }?
+}
+
+/// The next reply. Pushes on the way go to `pushes`.
+fn Client.reply(mut c: Client) -> resp.Value needs { std.sys.Net } fails { std.sys.IoError, resp.Error, Closed } {
+    while true {
+        while c.decoder.next()? is .Some(v) {
+            if v.is_push() { c.pushes.push(move v) } else { return v }
+        }
+        if receive(c.fd, mut c.decoder)? == 0 { fail Closed {} }
+    }
+    fail Closed {}
+}
+
+fn Client.call(mut c: Client, args: [view str]) -> resp.Value needs { std.sys.Net } fails { std.sys.IoError, resp.Error, Closed } {
+    c.send(args)?
+    c.reply()?
+}
+
+struct Mismatch { what: str }
+
+fn expect(ok: bool, what: str) -> () needs { std.sys.Stdio } fails { Mismatch, std.sys.IoError } {
+    if !ok { fail Mismatch { what: what.clone() } }
+    std.sys.Stdio.write_out("  ok  $what\n")?
+}
+
+/// What `DEBUG PROTOCOL` sends for each type, by protocol version.
+fn check_types(mut c: Client, protocol: resp.Protocol) -> () needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, resp.Error, Closed, Mismatch } {
+    let v3: bool = protocol == .Resp3
+    for name in ["string", "integer", "double", "null", "array", "set", "map", "attrib", "verbatim", "true", "false", "bignum"] {
+        let v = c.call(["DEBUG", "PROTOCOL", name])?
+        let ok: bool = match name {
+            "string" => v == resp.Value.from_bytes("Hello World"),
+            "integer" => v == resp.Value.Integer(12345),
+            "double" => (v is .Double { .. }) == v3 && v.as_f64() == .Some(3.141),
+            "null" => v == (if v3 { resp.Value.Null } else { resp.Value.NullBulk }),
+            "array" => v is .Array(items) && items.len() == 3,
+            "set" => (v is .Set { .. }) == v3 && v.as_items() is .Some(items) && items.len() == 3,
+            "map" => if v3 { v.as_entries() is .Some(entries) && entries.len() == 3 } else { v.as_items() is .Some(items) && items.len() == 6 },
+            "attrib" => v.as_attributes().is_some() == v3 && v.bare() == resp.Value.from_bytes("Some real reply following the attribute"),
+            "verbatim" => v.verbatim_format().is_some() == v3 && v.to_text() == .Some("This is a verbatim\nstring"),
+            "true" => v == (if v3 { resp.Value.Bool(true) } else { resp.Value.Integer(1) }),
+            "false" => v == (if v3 { resp.Value.Bool(false) } else { resp.Value.Integer(0) }),
+            _ => {
+                let digits = "1234567999999999999999999999999999999"
+                if v3 { v == resp.Value.BigNumber(std.bytes.of_str(digits)) } else { v.to_text() == .Some(digits) }
+            },
+        }
+        expect(ok, "DEBUG PROTOCOL $name")?
+    }
+}
+
+fn check_session(port: u16, protocol: resp.Protocol) -> () needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, resp.Error, Closed, Mismatch } {
+    let c = Client.connect(port)?
+    defer Client.close(move c)
+    let v3: bool = protocol == .Resp3
+
+    std.sys.Net.send(c.fd, resp.Hello { protocol, client_name: .Some("resp-live") }.to_command().encode())?
+    let hello = c.reply()?
+    let .Some(info) = resp.ServerInfo.from_value(hello) else { fail Mismatch { what: "HELLO" } }
+    std.sys.Stdio.write_out("${info.server} ${info.version}, RESP${info.proto}\n")?
+    expect(info.proto == protocol.version() && info.server == "redis", "HELLO")?
+
+    check_types(mut c, protocol)?
+
+    // Every byte value, in a key and in a value.
+    let all_bytes: Vec<u8> = [i.to_u8() for i in 0u64..256]
+    let set = resp.Command.new("SET").arg(all_bytes).arg(all_bytes)
+    let get = resp.Command.new("GET").arg(all_bytes)
+    let batch = std.bytes.Bytes.new()
+    set.encode_into(mut batch)
+    get.encode_into(mut batch)
+    std.sys.Net.send(c.fd, batch)?
+    expect(c.reply()? == resp.Value.Simple(std.bytes.of_str("OK")), "SET binary, pipelined")?
+    expect(c.reply()? == resp.Value.from_bytes(all_bytes), "GET binary, pipelined")?
+
+    // A value bigger than one read.
+    let big: Vec<u8> = Vec.filled<u8>(5000000, 'x')
+    std.sys.Net.send(c.fd, resp.Command.new("SET").arg("big").arg(big).encode())?
+    let _ = c.reply()?
+    expect(c.call(["GET", "big"])? == resp.Value.from_bytes(big), "GET 5 MB")?
+
+    expect(c.call(["GET", "missing"])?.is_null(), "GET missing")?
+    expect(c.call(["HSET", "h", "f", "1", "g", "2"])?.as_i64() == .Some(2), "HSET")?
+    let hash = c.call(["HGETALL", "h"])?
+    expect(hash.get_view("g") is .Some(g) && g.to_text() == .Some("2"), "HGETALL")?
+    expect(c.call(["ZADD", "z", "1.5", "m"])?.as_i64() == .Some(1), "ZADD")?
+    expect(c.call(["ZSCORE", "z", "m"])?.as_f64() == .Some(1.5), "ZSCORE")?
+    expect(c.call(["ZADD", "z", "-inf", "low"])?.as_i64() == .Some(1), "ZADD -inf")?
+    expect(c.call(["ZSCORE", "z", "low"])?.as_f64() == .Some(std.f64.NEG_INFINITY), "ZSCORE -inf")?
+    let wrong = c.call(["LPUSH", "h", "x"])?
+    expect(wrong.error_code() is .Some(code) && std.bytes.eq(code, b"WRONGTYPE"), "WRONGTYPE")?
+    let unknown = c.call(["NOSUCH\r\nCOMMAND"])?
+    expect(unknown.error_code() is .Some(code) && std.bytes.eq(code, b"ERR"), "unknown command")?
+    let tx = [c.call(["MULTI"])?, c.call(["INCR", "n"])?, c.call(["GET", "n"])?]
+    expect(tx[2].to_text() == .Some("QUEUED"), "MULTI")?
+    let exec = c.call(["EXEC"])?
+    expect(exec.as_items() is .Some(items) && items.len() == 2 && items[0].as_i64() == .Some(1), "EXEC")?
+
+    if v3 {
+        // In RESP3 a subscriber can still run commands, and its messages are pushes.
+        c.send(["SUBSCRIBE", "news"])?
+        let _ = c.call(["PING"])?
+        expect(c.call(["PUBLISH", "news", "hi"])?.as_i64() == .Some(1), "PUBLISH")?
+        let _ = c.call(["PING"])?
+        let message = resp.Value.Push([resp.Value.from_bytes(word) for word in ["message", "news", "hi"]])
+        expect(c.pushes.len() == 2 && c.pushes[1] == message, "push")?
+    }
+    expect(c.call(["FLUSHALL"])?.to_text() == .Some("OK"), "FLUSHALL")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try {
+            let port: u16 = std.num.parse_u64(args.get(0)?)?.to_u16()
+            check_session(port, .Resp2)?
+            check_session(port, .Resp3)?
+            0
+        } catch {
+            Mismatch { what } => { std.sys.Stdio.eprintln("wrong reply: $what"); 1 },
+            Closed {} => { std.sys.Stdio.eprintln("the server closed the connection"); 1 },
+            resp.Error { kind, at } => { std.sys.Stdio.eprintln("bad reply at byte $at: $kind"); 1 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 },
+            std.NotFound {} | std.Malformed { .. } | std.Overflow {} => { std.sys.Stdio.eprintln("usage: resp-live PORT"); 2 },
+        }
+    }
+}

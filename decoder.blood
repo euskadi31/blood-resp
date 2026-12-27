@@ -1,0 +1,296 @@
+namespace resp
+
+/// Decodes values from a stream that arrives in pieces of any size.
+///
+/// ```blood
+/// decoder.feed(chunk)
+/// while decoder.next()? is .Some(value) { handle(value) }
+/// ```
+///
+/// A value split across pieces picks up where it stopped: nothing already decoded is read again.
+/// Pushes come out in order with the replies, so check [[resp.Value.is_push]] first.
+pub struct Decoder {
+    priv buffer: std.bytes.Bytes,
+    /// Where the next token starts in `buffer`.
+    priv at: u64,
+    /// How much of the stream was dropped from the front of `buffer`.
+    priv dropped: u64,
+    /// The aggregates still open, outermost first.
+    priv open: Vec<Frame>,
+    priv limits: Limits,
+    /// The error that ended the stream.
+    priv failed: Option<Error>,
+}
+
+@derive(Copy, Eq)
+priv enum FrameKind {
+    Array,
+    Set,
+    Push,
+    Map,
+    /// The entries of an attribute.
+    Attribute,
+    /// The value an attribute describes; its `entries` are ready.
+    Described,
+    /// A streamed string.
+    Text,
+}
+
+/// An aggregate with parts still to come. `items` serves the lists, `entries` and `key` the maps,
+/// and `text` a streamed string.
+priv struct Frame {
+    kind: FrameKind,
+    /// How many items or entries are missing, or [[STREAMED]].
+    missing: u64,
+    items: Vec<Value> = Vec.new<Value>(),
+    entries: Vec<Entry> = Vec.new<Entry>(),
+    key: Option<Value> = .None,
+    text: Vec<u8> = Vec.new<u8>(),
+}
+
+priv const STREAMED: u64 = std.u64.MAX
+
+/// A header can claim any length, so this caps what one reserves before its items show up.
+priv const MAX_RESERVE: u64 = 1024
+
+pub fn Decoder.new() -> Decoder { Decoder.with_limits(Limits {}) }
+
+pub fn Decoder.with_limits(limits: Limits) -> Decoder {
+    Decoder {
+        buffer: std.bytes.Bytes.new(),
+        at: 0,
+        dropped: 0,
+        open: Vec.new<Frame>(),
+        limits,
+        failed: .None,
+    }
+}
+
+/// Adds received bytes. Call [[resp.Decoder.next]] afterwards, until it gives `.None`.
+pub fn Decoder.feed(mut d: Decoder, data: [u8]) {
+    d.compact()
+    d.buffer.push_bytes(data)
+}
+
+/// Lets `read` append to the decoder's own buffer, which saves the copy that
+/// [[resp.Decoder.feed]] makes. `read` must only append.
+pub fn Decoder.feed_with(mut d: Decoder, read: (mut std.bytes.Bytes) -> u64 fails E) -> u64 fails E {
+    d.compact()
+    read(mut d.buffer)?
+}
+
+/// How many bytes wait in the buffer, whether a partial value or whole ones not yet taken.
+pub fn Decoder.buffered(d: Decoder) -> u64 { d.buffer.len() - d.at }
+
+/// Whether the stream may end here: nothing is buffered and no value is half read.
+pub fn Decoder.is_idle(d: Decoder) -> bool { d.buffered() == 0 && d.open.is_empty() }
+
+/// Drops the consumed front of the buffer once that is at least half of it, so that every byte
+/// moves at most once on average.
+priv fn Decoder.compact(mut d: Decoder) {
+    if d.at == 0 || d.at < d.buffer.len() - d.at { return }
+    d.buffer.consume(d.at)
+    d.dropped += d.at
+    d.at = 0
+}
+
+/// The next whole value, or `.None` until more bytes arrive. An error is final: every later call
+/// fails with the same one.
+pub fn Decoder.next(mut d: Decoder) -> Option<Value> fails { Error } {
+    if d.failed is .Some(e) { fail e }
+    try {
+        decode_step(d.buffer.view_of(), mut d.at, mut d.open, d.limits)?
+    } catch { Error { kind, at } => {
+        let e = Error { kind, at: d.dropped + at }
+        d.failed = .Some(e)
+        fail e
+    } }
+}
+
+/// Decodes `src`, which must hold exactly one value.
+pub fn decode(src: [u8]) -> Value fails { Error } {
+    let at: u64 = 0
+    let .Some(value) = decode_prefix(src, mut at)? else { fail Error { kind: .Incomplete, at: src.len() } }
+    if at != src.len() { fail Error { kind: .TrailingBytes, at } }
+    value
+}
+
+/// Decodes the value at `at` and moves `at` past it. Gives `.None`, and leaves `at` alone, when
+/// `src` ends first. For input in pieces use [[resp.Decoder]], which doesn't start over.
+pub fn decode_prefix(src: [u8], mut at: u64) -> Option<Value> fails { Error } {
+    decode_prefix_with(src, mut at, Limits {})?
+}
+
+/// [[resp.decode_prefix]] with other limits.
+pub fn decode_prefix_with(src: [u8], mut at: u64, limits: Limits) -> Option<Value> fails { Error } {
+    let p: u64 = at
+    let open: Vec<Frame> = []
+    let value = decode_step(src, mut p, mut open, limits)?
+    if value.is_some() { at = p }
+    value
+}
+
+/// Reads tokens until a value is whole (`.Some`) or `src` runs out (`.None`), leaving in `open`
+/// and `at` what it takes to go on.
+priv fn decode_step(src: [u8], mut at: u64, mut open: Vec<Frame>, limits: Limits) -> Option<Value> fails { Error } {
+    while true {
+        let start: u64 = at
+        let .Some(token) = lex(src, mut at, limits)? else { return .None }
+        if open.len() > 0 && open[open.len() - 1].kind == .Text {
+            let .Some(text) = add_chunk(mut open, token, start, limits)? else { continue }
+            if close_into(mut open, move text, start, limits)? is .Some(v) { return .Some(v) }
+            continue
+        }
+        let whole: Value = match token {
+            .Bulk { data } => Value.Bulk(data.to_vec()),
+            .Integer { value } => Value.Integer(value),
+            .Simple { text } => Value.Simple(text.to_vec()),
+            .Error { text } => Value.Error(text.to_vec()),
+            .NullBulk => Value.NullBulk,
+            .NullArray => Value.NullArray,
+            .Null => Value.Null,
+            .Bool { value } => Value.Bool(value),
+            .Double { value } => Value.Double(value),
+            .BigNumber { digits } => Value.BigNumber(digits.to_vec()),
+            .BulkError { text } => Value.BulkError(text.to_vec()),
+            .Verbatim { data } => Value.Verbatim(data.to_vec()),
+            .Array { len: 0 } => Value.Array([]),
+            .Set { len: 0 } => Value.Set([]),
+            .Map { len: 0 } => Value.Map([]),
+            .Attribute { len: 0 } => {
+                // It describes the next value with nothing at all.
+                continue
+            },
+            .Push { len } => {
+                for i in 0..open.len() {
+                    if open[i].kind != .Described { fail Error { kind: .NestedPush, at: start } }
+                }
+                if len > 0 {
+                    open_frame(mut open, .Push, len, src.len() - at, start, limits)?
+                    continue
+                }
+                Value.Push([])
+            },
+            .End => end_stream(mut open, start)?,
+            .Chunk { .. } => fail Error { kind: .BadChunk, at: start },
+            .Array { len } => { open_frame(mut open, .Array, len, src.len() - at, start, limits)?; continue },
+            .Set { len } => { open_frame(mut open, .Set, len, src.len() - at, start, limits)?; continue },
+            .Map { len } => { open_frame(mut open, .Map, len, src.len() - at, start, limits)?; continue },
+            .Attribute { len } => { open_frame(mut open, .Attribute, len, src.len() - at, start, limits)?; continue },
+            .ArrayStream => { open_frame(mut open, .Array, STREAMED, 0, start, limits)?; continue },
+            .SetStream => { open_frame(mut open, .Set, STREAMED, 0, start, limits)?; continue },
+            .MapStream => { open_frame(mut open, .Map, STREAMED, 0, start, limits)?; continue },
+            .BulkStream => { open_frame(mut open, .Text, STREAMED, 0, start, limits)?; continue },
+        }
+        // Most values are one more item of a list that goes on.
+        if open.len() > 0 && open[open.len() - 1].takes_item() {
+            let top: u64 = open.len() - 1
+            open[top].missing -= 1
+            open[top].items.push(move whole)
+            continue
+        }
+        if close_into(mut open, move whole, start, limits)? is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// Opens an aggregate of `missing` parts, with `left` bytes of input after its header.
+priv fn open_frame(mut open: Vec<Frame>, kind: FrameKind, missing: u64, left: u64, start: u64, limits: Limits) -> () fails { Error } {
+    if open.len() >= limits.max_depth { fail Error { kind: .TooDeep, at: start } }
+    // The shortest item, `_` and CRLF, takes three bytes.
+    let reserve: u64 = std.num.min(std.num.min(missing, left / 3), MAX_RESERVE)
+    let frame = Frame { kind, missing }
+    if kind == .Map || kind == .Attribute { frame.entries.reserve(reserve) } else { frame.items.reserve(reserve) }
+    open.push(move frame)
+}
+
+/// Adds a whole value to the innermost aggregate, closing each one that it completes. Gives the
+/// value itself, or what it completed, once nothing is open.
+@inline
+priv fn close_into(mut open: Vec<Frame>, move value: Value, start: u64, limits: Limits) -> Option<Value> fails { Error } {
+    let v: Value = move value
+    while open.len() > 0 {
+        let top: u64 = open.len() - 1
+        if !open[top].add(move v, start, limits)? { return .None }
+        v = take_top(mut open)
+    }
+    .Some(move v)
+}
+
+/// Whether this is a list that needs more than one item, so that the next one can't complete it.
+@inline
+priv fn Frame.takes_item(f: Frame) -> bool {
+    (f.kind == .Array || f.kind == .Set) && f.missing > 1 && f.missing != STREAMED
+}
+
+/// Adds a value to an aggregate, and tells whether that was its last part.
+@inline
+priv fn Frame.add(mut f: Frame, move v: Value, start: u64, limits: Limits) -> bool fails { Error } {
+    let have: u64 = 0
+    match f.kind {
+        .Array | .Set | .Push | .Text => {
+            f.items.push(move v)
+            have = f.items.len()
+        },
+        .Map | .Attribute => {
+            let .Some(key) = std.mem.replace(mut f.key, .None) else {
+                f.key = .Some(move v)
+                return false
+            }
+            f.entries.push(Entry { key: move key, value: move v })
+            have = f.entries.len()
+        },
+        .Described => {
+            f.items.push(move v)
+            return true
+        },
+    }
+    if f.missing == STREAMED {
+        if have > limits.max_elements { fail Error { kind: .TooManyElements, at: start } }
+        return false
+    }
+    f.missing -= 1
+    if f.missing > 0 { return false }
+    if f.kind == .Attribute {
+        f.kind = .Described
+        return false
+    }
+    true
+}
+
+/// Removes the innermost aggregate, now whole, and builds its value.
+priv fn take_top(mut open: Vec<Frame>) -> Value {
+    let top: u64 = open.len() - 1
+    let v: Value = match open[top].kind {
+        .Array => Value.Array(std.mem.take(mut open[top].items)),
+        .Set => Value.Set(std.mem.take(mut open[top].items)),
+        .Push => Value.Push(std.mem.take(mut open[top].items)),
+        .Map | .Attribute => Value.Map(std.mem.take(mut open[top].entries)),
+        .Described => Value.Attributed {
+            attributes: std.mem.take(mut open[top].entries),
+            value: std.mem.replace(mut open[top].items[0], Value.Null),
+        },
+        .Text => Value.Bulk(std.mem.take(mut open[top].text)),
+    }
+    open.truncate(top)
+    v
+}
+
+/// Closes the innermost aggregate at a `.`, which only a streamed one may have.
+priv fn end_stream(mut open: Vec<Frame>, start: u64) -> Value fails { Error } {
+    if open.is_empty() { fail Error { kind: .UnexpectedEnd, at: start } }
+    let top: u64 = open.len() - 1
+    if open[top].missing != STREAMED || open[top].kind == .Text { fail Error { kind: .UnexpectedEnd, at: start } }
+    if open[top].key.is_some() { fail Error { kind: .MissingMapValue, at: start } }
+    take_top(mut open)
+}
+
+/// Adds a chunk to the streamed string that is open, and gives the string at the empty chunk.
+priv fn add_chunk(mut open: Vec<Frame>, token: Token, start: u64, limits: Limits) -> Option<Value> fails { Error } {
+    let .Chunk(data) = token else { fail Error { kind: .BadChunk, at: start } }
+    if data.len() == 0 { return .Some(take_top(mut open)) }
+    let top: u64 = open.len() - 1
+    if data.len() > limits.max_bulk_len - open[top].text.len() { fail Error { kind: .BulkTooLong, at: start } }
+    open[top].text.push_bytes(data)
+    .None
+}

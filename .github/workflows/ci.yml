@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BLOOD_VERSION: "0.0.24"
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-26]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@41b020de0f8213cccfbd1d538d937ca0eb4b9c1a # v0.0.24
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - run: blood test --release
+      - run: blood test --guard
+      - run: blood test --asan
+
+  live:
+    name: Live Redis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      redis:
+        image: redis:8.12.2@sha256:1a83f8503a70bf0197c8a1dbf96a12ade5954714e9170955cc6e9159431b7a71
+        # The checks use DEBUG PROTOCOL. "local" is not enough: the runner is outside the container.
+        command: --enable-debug-command yes
+        ports:
+          - 6379:6379
+        options: --health-cmd "redis-cli ping" --health-interval 1s --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@41b020de0f8213cccfbd1d538d937ca0eb4b9c1a # v0.0.24
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+      - run: blood run resp_live.main -- 6379
+
+  bench:
+    name: Benchmark builds and agrees
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@41b020de0f8213cccfbd1d538d937ca0eb4b9c1a # v0.0.24
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+      - run: cargo fmt --check
+        working-directory: bench/rust
+      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
+        working-directory: bench/rust
+      # Too short to time anything: this checks that the C, Rust and Blood programs decode the same.
+      - run: ./bench/run.py --rounds 1 --ms 5

@@ -1,0 +1,173 @@
+namespace resp
+
+/// The server's side: reads requests from a stream that arrives in pieces. A request is an array
+/// of bulk strings, or an inline command, which is a plain line for people on `telnet`.
+///
+/// It takes only what Redis takes from a client, so a peer can't make it build nested values.
+pub struct RequestDecoder {
+    priv buffer: std.bytes.Bytes,
+    priv at: u64,
+    priv dropped: u64,
+    /// The arguments read so far, and how many of this request are missing.
+    priv args: Vec<Vec<u8>>,
+    priv missing: u64,
+    priv limits: Limits,
+    priv failed: Option<Error>,
+}
+
+/// Redis's own limits for a request: 1,048,576 arguments, and lines of 64 KiB.
+pub fn RequestDecoder.new() -> RequestDecoder {
+    RequestDecoder.with_limits(Limits { max_elements: 1048576 })
+}
+
+pub fn RequestDecoder.with_limits(limits: Limits) -> RequestDecoder {
+    RequestDecoder {
+        buffer: std.bytes.Bytes.new(),
+        at: 0,
+        dropped: 0,
+        args: Vec.new<Vec<u8>>(),
+        missing: 0,
+        limits,
+        failed: .None,
+    }
+}
+
+/// Adds received bytes. Call [[resp.RequestDecoder.next]] afterwards, until it gives `.None`.
+pub fn RequestDecoder.feed(mut d: RequestDecoder, data: [u8]) {
+    if d.at > 0 && d.at >= d.buffer.len() - d.at {
+        d.buffer.consume(d.at)
+        d.dropped += d.at
+        d.at = 0
+    }
+    d.buffer.push_bytes(data)
+}
+
+/// The next request, never empty: its name, then its arguments. Gives `.None` until more bytes
+/// arrive. Like Redis, it skips blank lines and empty arrays. An error is final.
+pub fn RequestDecoder.next(mut d: RequestDecoder) -> Option<Vec<Vec<u8>>> fails { Error } {
+    if d.failed is .Some(e) { fail e }
+    try {
+        request_step(d.buffer.view_of(), mut d.at, mut d.args, mut d.missing, d.limits)?
+    } catch { Error { kind, at } => {
+        let e = Error { kind, at: d.dropped + at }
+        d.failed = .Some(e)
+        fail e
+    } }
+}
+
+priv fn request_step(src: [u8], mut at: u64, mut args: Vec<Vec<u8>>, mut missing: u64, limits: Limits) -> Option<Vec<Vec<u8>>> fails { Error } {
+    while at < src.len() {
+        let start: u64 = at
+        if missing > 0 {
+            if src[start] != '$' { fail Error { kind: .BadRequest, at: start } }
+            let .Some(token) = lex(src, mut at, limits)? else { return .None }
+            let .Bulk(data) = token else { fail Error { kind: .BadRequest, at: start } }
+            args.push(data.to_vec())
+            missing -= 1
+            if missing == 0 { return .Some(std.mem.take(mut args)) }
+            continue
+        }
+        if src[start] == '*' {
+            let .Some(token) = lex(src, mut at, limits)? else { return .None }
+            match token {
+                .Array { len } => {
+                    missing = len
+                    args.reserve(std.num.min(std.num.min(len, (src.len() - at) / 5), MAX_RESERVE))
+                },
+                .NullArray => {},
+                _ => fail Error { kind: .BadRequest, at: start },
+            }
+            continue
+        }
+        let end: u64 = std.bytes.find_byte(src, start, src.len(), LF)
+        if end - start > limits.max_line_len { fail Error { kind: .LineTooLong, at: start } }
+        if end == src.len() { return .None }
+        // A terminal may send a bare LF, which Redis accepts here. A CR counts as a space.
+        let words = try { split_inline(src[start..end])? } catch {
+            Error { kind, at: offset } => fail Error { kind, at: start + offset }
+        }
+        at = end + 1
+        if words.len() > 0 { return .Some(move words) }
+    }
+    .None
+}
+
+/// Splits an inline command into words, with the quoting of redis-cli and `redis.conf`. Double
+/// quotes know `\n`, `\r`, `\t`, `\b`, `\a`, `\xHH` and `\` before any other byte; single quotes
+/// know only `\'`.
+pub fn split_inline(line: [u8]) -> Vec<Vec<u8>> fails { Error } {
+    let words: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while true {
+        while i < line.len() && std.bytes.is_space(line[i]) { i += 1 }
+        if i == line.len() { break }
+        let word: Vec<u8> = []
+        while i < line.len() && !std.bytes.is_space(line[i]) {
+            let b: u8 = line[i]
+            if b != '"' && b != '\'' {
+                word.push(b)
+                i += 1
+                continue
+            }
+            let open: u64 = i
+            i = if b == '"' { read_double_quoted(line, i + 1, mut word) } else { read_single_quoted(line, i + 1, mut word) }
+            // Closed, and with a space or nothing after it.
+            if i > line.len() { fail Error { kind: .UnbalancedQuotes, at: open } }
+            if i < line.len() && !std.bytes.is_space(line[i]) { fail Error { kind: .UnbalancedQuotes, at: i } }
+        }
+        words.push(move word)
+    }
+    words
+}
+
+/// Reads up to the closing quote and returns the offset after it, or past the end without one.
+priv fn read_single_quoted(line: [u8], from: u64, mut word: Vec<u8>) -> u64 {
+    let i: u64 = from
+    while i < line.len() {
+        if line[i] == '\'' { return i + 1 }
+        if line[i] == '\\' && i + 1 < line.len() && line[i + 1] == '\'' { i += 1 }
+        word.push(line[i])
+        i += 1
+    }
+    line.len() + 1
+}
+
+priv fn read_double_quoted(line: [u8], from: u64, mut word: Vec<u8>) -> u64 {
+    let i: u64 = from
+    while i < line.len() {
+        if line[i] == '"' { return i + 1 }
+        if line[i] != '\\' || i + 1 == line.len() {
+            word.push(line[i])
+            i += 1
+            continue
+        }
+        if line[i + 1] == 'x' && i + 3 < line.len() && hex_byte(line[i + 2], line[i + 3]) is .Some(byte) {
+            word.push(byte)
+            i += 4
+            continue
+        }
+        word.push(match line[i + 1] {
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'b' => 8,
+            'a' => 7,
+            other => other,
+        })
+        i += 2
+    }
+    line.len() + 1
+}
+
+priv fn hex_byte(high: u8, low: u8) -> Option<u8> {
+    match (hex_digit(high), hex_digit(low)) {
+        (.Some(h), .Some(l)) => .Some(h * 16 + l),
+        _ => .None,
+    }
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    let lower: u8 = b | 32
+    if lower >= 'a' && lower <= 'f' { .Some(lower - 'a' + 10) } else { .None }
+}

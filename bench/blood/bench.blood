@@ -1,0 +1,150 @@
+/// This package: decodes a file of replies, or encodes commands, and prints how long one pass
+/// takes. Usage: `bench decode|scan FILE MIN_MS`, or `bench encode - MIN_MS`. See `../README.md`.
+namespace resp_bench
+
+priv const CHUNK: u64 = 16384
+priv const COMMANDS: u64 = 10000
+
+/// What a pass decoded, to compare between programs.
+@derive(Copy)
+struct Check { replies: u64 = 0, leaves: u64 = 0, bytes: u64 = 0, sum: u64 = 0 }
+
+fn Check.leaf(mut c: Check, bytes: u64, number: u64) {
+    c.leaves += 1
+    c.bytes += bytes
+    c.sum = c.sum.wrapping_add(number)
+}
+
+fn Check.visit(mut c: Check, v: resp.Value) {
+    match v {
+        .Array { items } | .Set { items } => for item in items { c.visit(item) },
+        .Map { entries } => for entry in entries { c.visit(entry.key); c.visit(entry.value) },
+        .Bulk { data } => c.leaf(data.len(), 0),
+        .Simple { text } => c.leaf(text.len(), 0),
+        .Integer { value } => c.leaf(0, value.to_u64()),
+        .Bool { value } => c.leaf(0, if value { 1 } else { 0 }),
+        .Double { value } => c.leaf(0, (value * 10000.0).round().to_i64().to_u64()),
+        _ => c.leaf(0, 0),
+    }
+}
+
+/// One pass over the stream, in 16 KiB pieces.
+fn decode(mut d: resp.Decoder, src: [u8]) -> u64 fails { resp.Error } {
+    let replies: u64 = 0
+    let at: u64 = 0
+    while at < src.len() {
+        let end: u64 = std.num.min(at + CHUNK, src.len())
+        d.feed(src[at..end])
+        while d.next()? is .Some(_v) { replies += 1 }
+        at = end
+    }
+    replies
+}
+
+fn verify(src: [u8]) -> Check fails { resp.Error } {
+    let c = Check {}
+    let d = resp.Decoder.new()
+    let at: u64 = 0
+    while at < src.len() {
+        let end: u64 = std.num.min(at + CHUNK, src.len())
+        d.feed(src[at..end])
+        while d.next()? is .Some(v) { c.replies += 1; c.visit(v) }
+        at = end
+    }
+    c
+}
+
+/// Tokens only, no payload copied. Gives the bytes read, which must be all of them.
+fn scan(src: [u8]) -> u64 fails { resp.Error } {
+    let l = resp.Lexer.new(src)
+    while l.next()? is .Some(token) { let _ = (token is .Null).black_box() }
+    l.offset()
+}
+
+struct Pair { key: str, value: str }
+
+fn encode(mut out: std.bytes.Bytes, pairs: [Pair]) {
+    out.clear()
+    for pair in pairs { resp.push_command(mut out, ["SET", pair.key, pair.value, "EX", "60"]) }
+}
+
+fn padded(n: u64, width: u64) -> str {
+    let digits = "$n"
+    let text: str = ""
+    for _ in digits.len()..width { text.push("0") }
+    text.push(digits)
+    text
+}
+
+@overflow(wrap)
+fn fnv(data: [u8]) -> u64 {
+    let hash: u64 = 14695981039346656037
+    for b in data { hash = (hash ^ b.to_u64()) * 1099511628211 }
+    hash
+}
+
+@derive(Copy)
+enum Op { Decode, Scan, Encode }
+
+fn run(op: Op, src: [u8], min_ns: u64) -> str fails { resp.Error } {
+    let pairs: Vec<Pair> = [Pair { key: "key:${padded(i, 12)}", value: padded(i * 7, 32) } for i in 0u64..COMMANDS]
+    let out = std.bytes.Bytes.new()
+    let d = resp.Decoder.new()
+    let check = match op {
+        .Decode => {
+            let c = verify(src)?
+            "${c.replies}:${c.leaves}:${c.bytes}:${c.sum}"
+        },
+        .Scan => if scan(src)? == src.len() { "${verify(src)?.replies}" } else { "incomplete" },
+        .Encode => { encode(mut out, pairs); "${out.len()}:${fnv(out)}" },
+    }
+    let replies: u64 = if op is .Encode { COMMANDS } else { verify(src)?.replies }
+    let bytes: u64 = if op is .Encode { out.len() } else { src.len() }
+
+    let times: Vec<u64> = Vec.with_capacity<u64>(100000)
+    let allocs: u64 = 0
+    // The first fifth of the time warms up and isn't counted.
+    let start: u64 = std.perf.now_ns()
+    let warm: u64 = start + min_ns / 5
+    let t0: u64 = start
+    while times.is_empty() || t0 < warm + min_ns {
+        let before: u64 = std.perf.heap_allocs()
+        let n: u64 = match op {
+            .Decode => decode(mut d, src)?,
+            .Scan => scan(src)?,
+            .Encode => { encode(mut out, pairs); out.len() },
+        }
+        let _ = n.black_box()
+        let t1: u64 = std.perf.now_ns()
+        allocs = std.perf.heap_allocs() - before
+        if t0 >= warm { times.push(t1 - t0) }
+        t0 = t1
+    }
+    times.sort()
+    "{\"median_ns\":${times[times.len() / 2]},\"min_ns\":${times[0]},\"passes\":${times.len()},\"replies\":$replies,\"bytes\":$bytes,\"allocs\":$allocs,\"check\":\"$check\"}\n"
+}
+
+@derive(Copy)
+struct Usage {}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try {
+            if args.len() != 3 { fail Usage {} }
+            let min_ns: u64 = std.num.parse_u64(args[2])? * 1000000
+            let line: str = match args[0] {
+                "decode" => run(.Decode, std.sys.Fs.read(args[1])?, min_ns)?,
+                "scan" => run(.Scan, std.sys.Fs.read(args[1])?, min_ns)?,
+                "encode" => run(.Encode, [], min_ns)?,
+                _ => fail Usage {},
+            }
+            std.sys.Stdio.write_out(line)?
+            0
+        } catch {
+            Usage {} | std.Malformed { .. } | std.Overflow {} => { std.sys.Stdio.eprintln("usage: bench decode|scan|encode FILE MIN_MS"); 2 },
+            resp.Error { kind, at } => { std.sys.Stdio.eprintln("bad reply at byte $at: $kind"); 1 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 },
+        }
+    }
+}

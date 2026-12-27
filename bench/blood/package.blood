@@ -1,0 +1,5 @@
+Package {
+    name: "resp-bench"
+    entry: "resp_bench.main"
+    deps: [Dep { name: "resp" }]
+}

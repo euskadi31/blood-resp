@@ -1,9 +1,77 @@
+/// RESP, the Redis serialization protocol, versions 2 and 3.
+///
+/// - [[resp.decode]] and [[resp.encode]] convert between bytes and an owned [[resp.Value]].
+/// - [[resp.Decoder]] does the same for a byte stream that arrives in pieces, such as a socket.
+/// - [[resp.Lexer]] reads borrowed [[resp.Token]]s without allocating.
+/// - [[resp.Encoder]] writes replies for the negotiated [[resp.Protocol]].
+/// - [[resp.Command]] builds requests, and [[resp.RequestDecoder]] reads them on the server side.
+///
+/// The package does no I/O. Specification:
+/// <https://redis.io/docs/latest/develop/reference/protocol-spec/>.
 namespace resp
 
-pub fn greet() -> str {
-    "hello from resp\n"
+/// The protocol version a connection speaks. A connection starts in `Resp2` until `HELLO 3`.
+@derive(Copy, Eq, Show)
+pub enum Protocol { Resp2, Resp3 }
+
+/// The number that `HELLO` takes for this version.
+pub fn Protocol.version(p: Protocol) -> i64 {
+    match p { .Resp2 => 2, .Resp3 => 3 }
 }
 
-test "greets" {
-    assert greet() == "hello from resp\n"
+/// What a peer may make the decoder accept or buffer. The defaults follow Redis and hiredis.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// Longest bulk payload, or streamed string in total. Redis calls it `proto-max-bulk-len`.
+    pub max_bulk_len: u64 = 536870912,
+    /// Longest line: a simple string, a simple error, a number or an inline command.
+    pub max_line_len: u64 = 65536,
+    /// Most elements in one aggregate; a map entry counts once.
+    pub max_elements: u64 = 4294967295,
+    /// Most aggregates open inside one another.
+    pub max_depth: u64 = 128,
+}
+
+/// Where and why decoding stopped. After one, the stream can't be resynchronized: close it.
+@derive(Copy, Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind,
+    /// Offset of the frame or byte at fault, from the start of the input or stream.
+    pub at: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    /// The first byte names no RESP type.
+    UnknownType { byte: u8 },
+    /// A line or payload isn't followed by CRLF, or a line holds a lone CR or LF.
+    BadLineEnding,
+    BadInteger,
+    BadLength,
+    BadNull,
+    BadBoolean,
+    BadDouble,
+    BadBigNumber,
+    /// A verbatim string without its three-byte format and colon.
+    BadVerbatim,
+    /// A `;` chunk outside a streamed string, or something else inside one.
+    BadChunk,
+    /// A `.` that closes nothing.
+    UnexpectedEnd,
+    /// A streamed map that ends between a key and its value.
+    MissingMapValue,
+    /// A push inside another reply; pushes only come between replies.
+    NestedPush,
+    LineTooLong,
+    BulkTooLong,
+    TooManyElements,
+    TooDeep,
+    /// The input ends inside a value. Only one-shot decoding reports it.
+    Incomplete,
+    /// Bytes follow the value. Only one-shot decoding reports it.
+    TrailingBytes,
+    /// A request that isn't an array of bulk strings.
+    BadRequest,
+    /// An inline command with an open quote, or text right after a closing one.
+    UnbalancedQuotes,
 }

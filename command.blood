@@ -1,0 +1,112 @@
+namespace resp
+
+/// A request: a command's name and its arguments, sent as an array of bulk strings. That form is
+/// the same in RESP2 and RESP3, and arguments need no quoting, whatever bytes they hold.
+///
+/// ```blood
+/// let set = resp.Command.new("SET").arg("greeting").arg("hello").arg("EX").arg_i64(60)
+/// set.encode_into(mut out)
+/// ```
+pub struct Command {
+    /// The arguments, already encoded.
+    priv body: std.bytes.Bytes,
+    priv len: u64,
+}
+
+pub fn Command.new(name: [u8]) -> Command {
+    let body = std.bytes.Bytes.new()
+    push_payload(mut body, '$', name)
+    Command { body: move body, len: 1 }
+}
+
+/// Adds an argument, text or bytes.
+pub fn Command.arg(move c: Command, data: [u8]) -> Command {
+    push_payload(mut c.body, '$', data)
+    c.len += 1
+    c
+}
+
+pub fn Command.arg_i64(move c: Command, value: i64) -> Command {
+    let text: str = ""
+    std.text.push_i64(mut text, value)
+    c.arg(text)
+}
+
+pub fn Command.arg_f64(move c: Command, value: f64) -> Command { c.arg(double_text(value)) }
+
+/// How many bulk strings the request has, its name included.
+pub fn Command.len(c: Command) -> u64 { c.len }
+
+/// Appends the request to `out`. To pipeline, append several and send them in one write.
+pub fn Command.encode_into(c: Command, mut out: std.bytes.Bytes) {
+    push_header(mut out, '*', c.len)
+    out.push_bytes(c.body)
+}
+
+pub fn Command.encode(c: Command) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(c.body.len() + 24)
+    c.encode_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Appends a request straight from its parts, without building a [[resp.Command]].
+pub fn push_command(mut out: std.bytes.Bytes, args: [view str]) {
+    push_header(mut out, '*', args.len())
+    for arg in args { push_payload(mut out, '$', arg) }
+}
+
+/// `HELLO`, which a client sends first to pick a protocol version and log in.
+pub struct Hello {
+    pub protocol: Protocol = .Resp3,
+    pub auth: Option<Hello.Auth> = .None,
+    /// A name for the connection, as `CLIENT SETNAME` sets.
+    pub client_name: Option<str> = .None,
+}
+
+/// Redis calls the user of a password-only server `default`.
+pub struct Hello.Auth { pub username: str = "default", pub password: str }
+
+pub fn Hello.to_command(h: Hello) -> Command {
+    let c = Command.new("HELLO").arg_i64(h.protocol.version())
+    if h.auth is .Some(auth) { c = c.arg("AUTH").arg(auth.username).arg(auth.password) }
+    if h.client_name is .Some(name) { c = c.arg("SETNAME").arg(name) }
+    c
+}
+
+/// What a server says about itself in its reply to `HELLO`.
+pub struct ServerInfo {
+    pub server: str,
+    pub version: str,
+    /// The protocol version that the connection now speaks.
+    pub proto: i64,
+    /// Not every server sends the rest.
+    pub id: Option<i64>,
+    /// `standalone`, `sentinel` or `cluster`
+    pub mode: Option<str>,
+    /// `master` or `replica`
+    pub role: Option<str>,
+}
+
+/// Reads a `HELLO` reply: a map, or RESP2's flat array. `.None` for anything else, such as the
+/// error `NOPROTO`, or if one of the three mandatory fields is missing.
+pub fn ServerInfo.from_value(v: Value) -> Option<ServerInfo> {
+    let .Some(server) = text_field(v, "server") else { return .None }
+    let .Some(version) = text_field(v, "version") else { return .None }
+    let .Some(proto) = integer_field(v, "proto") else { return .None }
+    .Some(ServerInfo {
+        server: move server,
+        version: move version,
+        proto,
+        id: integer_field(v, "id"),
+        mode: text_field(v, "mode"),
+        role: text_field(v, "role"),
+    })
+}
+
+priv fn text_field(v: Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(field) { field.to_text() } else { .None }
+}
+
+priv fn integer_field(v: Value, key: str) -> Option<i64> {
+    if v.get_view(key) is .Some(field) { field.as_i64() } else { .None }
+}
