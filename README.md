@@ -80,3 +80,7 @@ blood check && blood test && blood lint
 ./live/run.sh      # against a real Redis, in both versions; needs redis-server
 ./bench/run.py     # needs clang, cargo, git and python3
 ```
+
+## License
+
+[MIT](LICENSE)
