@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BLOOD_VERSION: "0.0.24"
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-26]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@41b020de0f8213cccfbd1d538d937ca0eb4b9c1a # v0.0.24
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - run: blood test --release
+      - run: blood test --guard
+      - run: blood test --asan
+
+  live:
+    name: Live Redis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      REDIS_VERSION: "8.12.2"
+      # From https://github.com/redis/redis-hashes
+      REDIS_SHA256: 4e8d8d5d9922eff2357a1c091bf1dc88438c3cded5dd1a826b38d0a8dd667c00
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@41b020de0f8213cccfbd1d538d937ca0eb4b9c1a # v0.0.24
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: redis
+        with:
+          path: ~/redis-bin
+          key: redis-${{ runner.os }}-${{ runner.arch }}-${{ env.REDIS_SHA256 }}
+      - name: Build Redis
+        if: steps.redis.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSLO "https://download.redis.io/releases/redis-$REDIS_VERSION.tar.gz"
+          echo "$REDIS_SHA256  redis-$REDIS_VERSION.tar.gz" | sha256sum -c -
+          tar xzf "redis-$REDIS_VERSION.tar.gz"
+          make -C "redis-$REDIS_VERSION/src" -j"$(nproc)" redis-server redis-cli
+          mkdir -p ~/redis-bin
+          cp "redis-$REDIS_VERSION"/src/redis-{server,cli} ~/redis-bin/
+      - run: echo "$HOME/redis-bin" >> "$GITHUB_PATH"
+      - run: ./live/run.sh
+
+  bench:
+    name: Benchmark builds and agrees
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@41b020de0f8213cccfbd1d538d937ca0eb4b9c1a # v0.0.24
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+      - run: cargo fmt --check
+        working-directory: bench/rust
+      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
+        working-directory: bench/rust
+      # Too short to time anything: this checks that the C, Rust and Blood programs decode the same.
+      - run: ./bench/run.py --rounds 1 --ms 5
