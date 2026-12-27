@@ -1,0 +1,131 @@
+namespace resp
+
+priv fn sent(c: Command) -> str { std.text.from_utf8_lossy(c.encode()) }
+
+/// Requests as text, words joined with `|`.
+priv fn lines(requests: Vec<Vec<Vec<u8>>>) -> Vec<str> {
+    [std.text.join([std.text.from_utf8_lossy(word) for word in words], "|") for words in requests]
+}
+
+priv fn read_requests(src: [u8], step: u64) -> Vec<str> fails { Error } {
+    let d = RequestDecoder.new()
+    let out: Vec<Vec<Vec<u8>>> = []
+    let at: u64 = 0
+    while at < src.len() {
+        let end: u64 = std.num.min(at + step, src.len())
+        d.feed(src[at..end])
+        while d.next()? is .Some(words) { out.push(move words) }
+        at = end
+    }
+    lines(out)
+}
+
+priv fn request_error(src: [u8]) -> Option<Error> {
+    try { let _ = read_requests(src, 1000)?; .None } catch { e => .Some(e) }
+}
+
+test "commands are arrays of bulk strings" {
+    assert sent(Command.new("LLEN").arg("mylist")) == "*2\r\n$4\r\nLLEN\r\n$6\r\nmylist\r\n"
+    let set = Command.new("SET").arg("k\r\n").arg(b"\x00").arg("EX").arg_i64(-60).arg_f64(0.5)
+    assert set.len() == 6
+    assert sent(set) == "*6\r\n$3\r\nSET\r\n$3\r\nk\r\n\r\n$1\r\n\x00\r\n$2\r\nEX\r\n$3\r\n-60\r\n$3\r\n0.5\r\n"
+    let out = std.bytes.Bytes.new()
+    push_command(mut out, ["LLEN", "mylist"])
+    Command.new("PING").encode_into(mut out)
+    assert out.to_str()? == "*2\r\n$4\r\nLLEN\r\n$6\r\nmylist\r\n*1\r\n$4\r\nPING\r\n"
+}
+
+test "HELLO carries its options" {
+    assert read_requests(Hello {}.to_command().encode(), 1000)? == ["HELLO|3"]
+    let full = Hello {
+        protocol: .Resp2,
+        auth: .Some(Hello.Auth { password: "s3cret" }),
+        client_name: .Some("app"),
+    }
+    assert read_requests(full.to_command().encode(), 1000)? == ["HELLO|2|AUTH|default|s3cret|SETNAME|app"]
+}
+
+test "reads the HELLO reply of both versions" {
+    let e = Encoder.new(.Resp3)
+    for protocol in [Protocol.Resp3, Protocol.Resp2] {
+        e.clear()
+        e.set_protocol(protocol)
+        e.map(4)
+        e.bulk("server")
+        e.bulk("redis")
+        e.bulk("version")
+        e.bulk("8.0.0")
+        e.bulk("proto")
+        e.integer(protocol.version())
+        e.bulk("role")
+        e.bulk("master")
+        let .Some(info) = ServerInfo.from_value(decode(e.view_of())?) else { assert false; return }
+        assert info.server == "redis"
+        assert info.version == "8.0.0"
+        assert info.proto == protocol.version()
+        assert info.role == .Some("master")
+        assert info.mode.is_none()
+    }
+    assert ServerInfo.from_value(decode(b"-NOPROTO sorry, this protocol version is not supported.\r\n")?).is_none()
+}
+
+test "a server reads arrays and inline commands" {
+    let src = b"*2\r\n$4\r\nLLEN\r\n$6\r\nmylist\r\nPING\r\n\r\n*0\r\n*-1\r\nEXISTS  somekey \n*1\r\n$4\r\nPING\r\n"
+    for step in 1..src.len() + 1 {
+        assert read_requests(src, step)? == ["LLEN|mylist", "PING", "EXISTS|somekey", "PING"]
+    }
+}
+
+test "a server refuses other requests" {
+    assert request_error(b"*1\r\n:1\r\n") == .Some(Error { kind: .BadRequest, at: 4 })
+    assert request_error(b"*1\r\n$-1\r\n") == .Some(Error { kind: .BadRequest, at: 4 })
+    // At the first byte: a server shouldn't buffer what it will refuse.
+    assert request_error(b"*1\r\n!") == .Some(Error { kind: .BadRequest, at: 4 })
+    assert request_error(b"*?\r\n") == .Some(Error { kind: .BadRequest, at: 0 })
+    assert request_error(b"*1048577\r\n") == .Some(Error { kind: .TooManyElements, at: 0 })
+    assert request_error(b"*1\r\n$536870913\r\n") == .Some(Error { kind: .BulkTooLong, at: 4 })
+    assert request_error(b"PING\r\nSET \"k\r\n") == .Some(Error { kind: .UnbalancedQuotes, at: 10 })
+    let endless: Vec<u8> = Vec.filled<u8>(70000, 'a')
+    assert request_error(endless) == .Some(Error { kind: .LineTooLong, at: 0 })
+}
+
+priv fn words(line: str) -> Vec<str> fails { Error } {
+    [std.text.from_utf8_lossy(word) for word in split_inline(line)?]
+}
+
+test "splits inline commands as redis-cli does" {
+    assert words("SET key value")? == ["SET", "key", "value"]
+    assert words("  \t ")?.is_empty()
+    assert words("SET \"a b\" 'c d'")? == ["SET", "a b", "c d"]
+    assert words("\"\" ''")? == ["", ""]
+    assert words(r#""\x41\n\t\"\\\q" 'it\'s \n'"#)? == ["A\n\t\"\\q", "it's \\n"]
+    assert words(r#""\xZZ""#)? == ["xZZ"]
+    for bad in ["\"open", "'open", "\"a\"b", "'a'b"] {
+        assert (try split_inline(bad)).is_err()
+    }
+}
+
+test "a flat array looks up keys only, not values" {
+    let v = decode(b"*4\r\n+a\r\n+b\r\n+b\r\n+c\r\n")?
+    assert v.get_view("b") is .Some(found) && found.to_text() == .Some("c")
+    assert v.get_view("c").is_none()
+}
+
+test "accessors look through attributes and across versions" {
+    let v = decode(b"|1\r\n+ttl\r\n:1\r\n=8\r\ntxt:text\r\n")?
+    assert v.to_text() == .Some("text")
+    assert v.verbatim_format() is .Some(format) && std.bytes.eq(format, b"txt")
+    assert v.as_i64().is_none()
+    assert decode(b"$3\r\n1.5\r\n")?.as_f64() == .Some(1.5)
+    assert decode(b":1\r\n")?.as_bool() == .Some(true)
+    assert decode(b":2\r\n")?.as_bool().is_none()
+    assert decode(b"$2\r\n\xff\xfe\r\n")?.to_text().is_none()
+    for null in ["_\r\n", "$-1\r\n", "*-1\r\n"] { assert decode(null)?.is_null() }
+    let e = decode(b"!9\r\nWRONGTYPE\r\n")?
+    assert e.is_error()
+    assert e.to_text().is_none()
+    assert e.error_code() is .Some(code) && std.bytes.eq(code, b"WRONGTYPE")
+    assert decode(b"-oops it broke\r\n")?.error_code() is .Some(code) && code.len() == 0
+    let .Some(big) = decode(b"(+123456789012345678901234567890\r\n")?.as_big_int() else { assert false; return }
+    assert big.to_str() == "123456789012345678901234567890"
+}

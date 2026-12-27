@@ -1,0 +1,430 @@
+namespace resp
+
+/// One RESP element, borrowing its payload from the input. An aggregate is only its header: the
+/// elements follow as tokens of their own.
+@derive(Copy)
+pub enum Token {
+    /// `+text`
+    Simple { text: [u8] },
+    /// `-text`
+    Error { text: [u8] },
+    /// `:value`
+    Integer { value: i64 },
+    /// `$len`, then the payload
+    Bulk { data: [u8] },
+    /// `$-1`, the RESP2 null string
+    NullBulk,
+    /// `*-1`, the RESP2 null array
+    NullArray,
+    /// `_`
+    Null,
+    /// `#t` or `#f`
+    Bool { value: bool },
+    /// `,value`
+    Double { value: f64 },
+    /// `(digits`, with the sign as sent
+    BigNumber { digits: [u8] },
+    /// `!len`, then the message
+    BulkError { text: [u8] },
+    /// `=len`, then `fmt:text`; see [[resp.verbatim_format]] and [[resp.verbatim_text]]
+    Verbatim { data: [u8] },
+    /// `*len`
+    Array { len: u64 },
+    /// `~len`
+    Set { len: u64 },
+    /// `>len`
+    Push { len: u64 },
+    /// `%len`, in entries: twice as many tokens follow, at least
+    Map { len: u64 },
+    /// `|len`, in entries, and then the value they describe
+    Attribute { len: u64 },
+    /// `$?`: [[resp.Token.Chunk]]s follow, up to an empty one
+    BulkStream,
+    /// `;len`, then a piece of a streamed string
+    Chunk { data: [u8] },
+    /// `*?`: elements follow, up to [[resp.Token.End]]
+    ArrayStream,
+    /// `~?`
+    SetStream,
+    /// `%?`
+    MapStream,
+    /// `.`
+    End,
+}
+
+/// The three-byte format of a verbatim payload, such as `txt` or `mkd`.
+pub fn verbatim_format(data: [u8]) -> [u8] { data[..3] }
+
+/// The text of a verbatim payload, after its format and colon.
+pub fn verbatim_text(data: [u8]) -> [u8] { data[4..] }
+
+/// Reads tokens from a borrowed slice, without allocating. It checks each token but not how they
+/// nest; [[resp.Decoder]] does that too.
+@derive(Copy)
+pub struct Lexer {
+    priv src: [u8],
+    priv at: u64,
+    priv limits: Limits,
+}
+
+pub fn Lexer.new(src: [u8]) -> Lexer {
+    Lexer { src, at: 0, limits: Limits {} }
+}
+
+pub fn Lexer.with_limits(l: Lexer, limits: Limits) -> Lexer {
+    Lexer { src: l.src, at: l.at, limits }
+}
+
+/// How many bytes the tokens read so far took.
+pub fn Lexer.offset(l: Lexer) -> u64 { l.at }
+
+/// The next token, or `.None` when the input ends before it does. `.None` moves nothing, so a
+/// longer input can be read again from [[resp.Lexer.offset]].
+@inline
+pub fn Lexer.next(mut l: Lexer) -> Option<Token> fails { Error } {
+    lex(l.src, mut l.at, l.limits)?
+}
+
+priv const CR: u8 = 13
+priv const LF: u8 = 10
+
+/// Reads the token at `at` and moves `at` past it, or gives `.None` when it isn't all there yet.
+@inline
+priv fn lex(src: [u8], mut at: u64, limits: Limits) -> Option<Token> fails { Error } {
+    let start: u64 = at
+    if start >= src.len() { return .None }
+    let first: u8 = src[start]
+    if first == '$' { return lex_bulk(src, mut at, limits)? }
+    if first == ':' {
+        let p: u64 = start + 1
+        let .Some(value) = lex_integer(src, mut p, limits)? else { return .None }
+        at = p
+        return .Some(.Integer { value })
+    }
+    if first == '+' {
+        let .Some(text) = lex_line(src, mut at, limits)? else { return .None }
+        return .Some(.Simple { text })
+    }
+    if first == '*' {
+        let p: u64 = start + 1
+        let .Some(n) = lex_length(src, mut p, limits)? else { return .None }
+        at = p
+        return .Some(match n {
+            .Known { len } => { check_elements(len, start, limits)?; Token.Array { len } },
+            .Null => Token.NullArray,
+            .Streamed => Token.ArrayStream,
+        })
+    }
+    lex_rare(src, mut at, limits)?
+}
+
+@inline(never)
+priv fn lex_rare(src: [u8], mut at: u64, limits: Limits) -> Option<Token> fails { Error } {
+    let start: u64 = at
+    match src[start] {
+        '-' => {
+            let .Some(text) = lex_line(src, mut at, limits)? else { return .None }
+            .Some(.Error { text })
+        },
+        '_' => {
+            let .Some(line) = lex_line(src, mut at, limits)? else { return .None }
+            if line.len() != 0 { fail Error { kind: .BadNull, at: start } }
+            .Some(.Null)
+        },
+        '#' => {
+            let .Some(line) = lex_line(src, mut at, limits)? else { return .None }
+            if line.len() == 1 && line[0] == 't' { return .Some(.Bool { value: true }) }
+            if line.len() == 1 && line[0] == 'f' { return .Some(.Bool { value: false }) }
+            fail Error { kind: .BadBoolean, at: start }
+        },
+        ',' => {
+            let .Some(line) = lex_line(src, mut at, limits)? else { return .None }
+            let .Some(value) = parse_double(line) else { fail Error { kind: .BadDouble, at: start } }
+            .Some(.Double { value })
+        },
+        '(' => {
+            let .Some(digits) = lex_line(src, mut at, limits)? else { return .None }
+            if !is_big_number(digits) { fail Error { kind: .BadBigNumber, at: start } }
+            .Some(.BigNumber { digits })
+        },
+        '!' => {
+            let .Some(text) = lex_payload(src, mut at, limits)? else { return .None }
+            .Some(.BulkError { text })
+        },
+        '=' => {
+            let .Some(data) = lex_payload(src, mut at, limits)? else { return .None }
+            if data.len() < 4 || data[3] != ':' { fail Error { kind: .BadVerbatim, at: start } }
+            .Some(.Verbatim { data })
+        },
+        ';' => {
+            let p: u64 = start + 1
+            let .Some(n) = lex_length(src, mut p, limits)? else { return .None }
+            let .Known { len } = n else { fail Error { kind: .BadLength, at: start } }
+            if len == 0 {
+                // The closing chunk has no payload, and so no CRLF for one.
+                at = p
+                return .Some(.Chunk { data: src[p..p] })
+            }
+            let .Some(data) = take_payload(src, mut p, start, len, limits)? else { return .None }
+            at = p
+            .Some(.Chunk { data })
+        },
+        '~' => {
+            let p: u64 = start + 1
+            let .Some(n) = lex_length(src, mut p, limits)? else { return .None }
+            let token: Token = match n {
+                .Known { len } => { check_elements(len, start, limits)?; Token.Set { len } },
+                .Streamed => Token.SetStream,
+                .Null => fail Error { kind: .BadLength, at: start },
+            }
+            at = p
+            .Some(token)
+        },
+        '%' => {
+            let p: u64 = start + 1
+            let .Some(n) = lex_length(src, mut p, limits)? else { return .None }
+            let token: Token = match n {
+                .Known { len } => { check_elements(len, start, limits)?; Token.Map { len } },
+                .Streamed => Token.MapStream,
+                .Null => fail Error { kind: .BadLength, at: start },
+            }
+            at = p
+            .Some(token)
+        },
+        '>' => {
+            let p: u64 = start + 1
+            let .Some(n) = lex_length(src, mut p, limits)? else { return .None }
+            let .Known { len } = n else { fail Error { kind: .BadLength, at: start } }
+            check_elements(len, start, limits)?
+            at = p
+            .Some(.Push { len })
+        },
+        '|' => {
+            let p: u64 = start + 1
+            let .Some(n) = lex_length(src, mut p, limits)? else { return .None }
+            let .Known { len } = n else { fail Error { kind: .BadLength, at: start } }
+            check_elements(len, start, limits)?
+            at = p
+            .Some(.Attribute { len })
+        },
+        '.' => {
+            let .Some(line) = lex_line(src, mut at, limits)? else { return .None }
+            if line.len() != 0 { fail Error { kind: .BadLineEnding, at: start } }
+            .Some(.End)
+        },
+        byte => fail Error { kind: .UnknownType { byte }, at: start },
+    }
+}
+
+/// A length after a type byte: a count, `-1`, or `?`.
+@derive(Copy)
+priv enum Length { Known { len: u64 }, Null, Streamed }
+
+@inline
+priv fn check_elements(len: u64, start: u64, limits: Limits) -> () fails { Error } {
+    if len > limits.max_elements { fail Error { kind: .TooManyElements, at: start } }
+}
+
+@inline
+priv fn lex_bulk(src: [u8], mut at: u64, limits: Limits) -> Option<Token> fails { Error } {
+    let start: u64 = at
+    let p: u64 = start + 1
+    let .Some(n) = lex_length(src, mut p, limits)? else { return .None }
+    match n {
+        .Known { len } => {
+            let .Some(data) = take_payload(src, mut p, start, len, limits)? else { return .None }
+            at = p
+            .Some(.Bulk { data })
+        },
+        .Null => { at = p; .Some(.NullBulk) },
+        .Streamed => { at = p; .Some(.BulkStream) },
+    }
+}
+
+/// A payload that must have a plain length: a bulk error or a verbatim string.
+priv fn lex_payload(src: [u8], mut at: u64, limits: Limits) -> Option<[u8]> from { src } fails { Error } {
+    let start: u64 = at
+    let p: u64 = start + 1
+    let .Some(n) = lex_length(src, mut p, limits)? else { return .None }
+    let .Known { len } = n else { fail Error { kind: .BadLength, at: start } }
+    let .Some(data) = take_payload(src, mut p, start, len, limits)? else { return .None }
+    at = p
+    .Some(data)
+}
+
+/// `len` bytes at `at` and their CRLF. `start` is the frame's own offset, for errors.
+@inline
+priv fn take_payload(src: [u8], mut at: u64, start: u64, len: u64, limits: Limits) -> Option<[u8]> from { src } fails { Error } {
+    if len > limits.max_bulk_len { fail Error { kind: .BulkTooLong, at: start } }
+    let from: u64 = at
+    let left: u64 = src.len() - from
+    // `left - len` first: `len + 2` could overflow with a limit near `u64.MAX`.
+    if left < len || left - len < 2 {
+        if left > len && src[from + len] != CR { fail Error { kind: .BadLineEnding, at: from + len } }
+        return .None
+    }
+    let end: u64 = from + len
+    if src[end] != CR || src[end + 1] != LF { fail Error { kind: .BadLineEnding, at: end } }
+    at = end + 2
+    .Some(src[from..end])
+}
+
+/// The line after the type byte at `at`, without its CRLF.
+@inline
+priv fn lex_line(src: [u8], mut at: u64, limits: Limits) -> Option<[u8]> from { src } fails { Error } {
+    let from: u64 = at + 1
+    let end: u64 = find_line_end(src, from)
+    if end - from > limits.max_line_len { fail Error { kind: .LineTooLong, at } }
+    if end >= src.len() { return .None }
+    if src[end] != CR { fail Error { kind: .BadLineEnding, at: end } }
+    if end + 1 >= src.len() { return .None }
+    if src[end + 1] != LF { fail Error { kind: .BadLineEnding, at: end } }
+    at = end + 2
+    .Some(src[from..end])
+}
+
+/// The first CR or LF from `from` on, or `src.len()`.
+@inline
+priv fn find_line_end(src: [u8], from: u64) -> u64 {
+    let i: u64 = from
+    let n: u64 = src.len()
+    while n - i >= 16 {
+        let block: simd<u8, 16> = std.simd.u8x16.load(src, i)
+        let hits: u32 = ((block == std.simd.u8x16.splat(CR)) | (block == std.simd.u8x16.splat(LF))).bitmask()
+        if hits != 0 { return i + hits.trailing_zeros().to_u64() }
+        i += 16
+    }
+    while i < n {
+        let b: u8 = src[i]
+        if b == CR || b == LF { return i }
+        i += 1
+    }
+    n
+}
+
+/// `[+-]digits CRLF` at `at`, as an `i64`.
+@inline
+@overflow(wrap)
+priv fn lex_integer(src: [u8], mut at: u64, limits: Limits) -> Option<i64> fails { Error } {
+    let from: u64 = at
+    let n: u64 = src.len()
+    let i: u64 = from
+    let negative: bool = false
+    if i < n && (src[i] == '-' || src[i] == '+') {
+        negative = src[i] == '-'
+        i += 1
+    }
+    let digits: u64 = i
+    let mag: u64 = 0
+    // 18 digits always fit, so nothing here can wrap.
+    while i < n && i - digits < 18 {
+        let d: u8 = src[i] - '0'
+        if d > 9 { break }
+        mag = mag * 10 + d.to_u64()
+        i += 1
+    }
+    if i >= n { return .None }
+    if src[i] != CR || i == digits { return lex_long_integer(src, mut at, limits)? }
+    if i + 1 >= n { return .None }
+    if src[i + 1] != LF { fail Error { kind: .BadLineEnding, at: i } }
+    at = i + 2
+    let v: i64 = mag.to_i64()
+    .Some(if negative { -v } else { v })
+}
+
+/// The rest: 19 digits, leading zeros past that, and everything malformed.
+@cold
+priv fn lex_long_integer(src: [u8], mut at: u64, limits: Limits) -> Option<i64> fails { Error } {
+    let start: u64 = at - 1
+    let p: u64 = start
+    let .Some(line) = lex_line(src, mut p, limits)? else { return .None }
+    let value: i64 = std.num.parse_i64_bytes(line) ?? fail Error { kind: .BadInteger, at: start }
+    at = p
+    .Some(value)
+}
+
+/// `digits CRLF`, `-1 CRLF` or `? CRLF` at `at`.
+@inline
+@overflow(wrap)
+priv fn lex_length(src: [u8], mut at: u64, limits: Limits) -> Option<Length> fails { Error } {
+    let from: u64 = at
+    let n: u64 = src.len()
+    let i: u64 = from
+    let len: u64 = 0
+    while i < n && i - from < 18 {
+        let d: u8 = src[i] - '0'
+        if d > 9 { break }
+        len = len * 10 + d.to_u64()
+        i += 1
+    }
+    if i >= n { return .None }
+    if src[i] != CR || i == from { return lex_odd_length(src, mut at, limits)? }
+    if i + 1 >= n { return .None }
+    if src[i + 1] != LF { fail Error { kind: .BadLineEnding, at: i } }
+    at = i + 2
+    .Some(.Known { len })
+}
+
+@cold
+priv fn lex_odd_length(src: [u8], mut at: u64, limits: Limits) -> Option<Length> fails { Error } {
+    let start: u64 = at - 1
+    let p: u64 = start
+    let .Some(line) = lex_line(src, mut p, limits)? else { return .None }
+    let length: Length = if line.len() == 1 && line[0] == '?' {
+        Length.Streamed
+    } else if line.len() == 2 && line[0] == '-' && line[1] == '1' {
+        Length.Null
+    } else {
+        fail Error { kind: .BadLength, at: start }
+    }
+    at = p
+    .Some(length)
+}
+
+/// Whether `digits` is an optional sign and then only decimal digits, at least one.
+priv fn is_big_number(digits: [u8]) -> bool {
+    let i: u64 = if digits.len() > 0 && (digits[0] == '-' || digits[0] == '+') { 1 } else { 0 }
+    i < digits.len() && skip_digits(digits, i) == digits.len()
+}
+
+priv fn skip_digits(s: [u8], from: u64) -> u64 {
+    let i: u64 = from
+    while i < s.len() && s[i] >= '0' && s[i] <= '9' { i += 1 }
+    i
+}
+
+/// A double as RESP3 writes it, which is stricter than `std.num.parse_f64`: `.5`, `5.` and
+/// `infinity` are errors. Redis before 7.2 sends libc's own NaN, such as `-nan` or `nan(0x1)`.
+priv fn parse_double(line: [u8]) -> Option<f64> {
+    let signed: bool = line.len() > 0 && (line[0] == '-' || line[0] == '+')
+    let from: u64 = if signed { 1 } else { 0 }
+    let rest: [u8] = line[from..]
+    let whole: u64 = skip_digits(rest, 0)
+    if whole == 0 {
+        if std.bytes.eq(line, b"inf") { return .Some(std.f64.INFINITY) }
+        if std.bytes.eq(line, b"-inf") { return .Some(std.f64.NEG_INFINITY) }
+        return if is_nan_text(rest) { .Some(std.f64.NAN) } else { .None }
+    }
+    let i: u64 = whole
+    if i < rest.len() && rest[i] == '.' {
+        let end: u64 = skip_digits(rest, i + 1)
+        if end == i + 1 { return .None }
+        i = end
+    }
+    if i < rest.len() && (rest[i] == 'e' || rest[i] == 'E') {
+        i += 1
+        if i < rest.len() && (rest[i] == '-' || rest[i] == '+') { i += 1 }
+        let end: u64 = skip_digits(rest, i)
+        if end == i { return .None }
+        i = end
+    }
+    if i != rest.len() { return .None }
+    try { .Some(std.num.parse_f64_bytes(line)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn is_nan_text(s: [u8]) -> bool {
+    if s.len() < 3 { return false }
+    // `| 32` lowers an ASCII letter.
+    if (s[0] | 32) != 'n' || (s[1] | 32) != 'a' || (s[2] | 32) != 'n' { return false }
+    s.len() == 3 || (s.len() >= 5 && s[3] == '(' && s[s.len() - 1] == ')')
+}

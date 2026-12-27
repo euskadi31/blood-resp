@@ -1,0 +1,262 @@
+namespace resp
+
+priv fn simple(s: str) -> Value { Value.Simple(std.bytes.of_str(s)) }
+priv fn bulk(s: str) -> Value { Value.from_bytes(s) }
+priv fn int(n: i64) -> Value { Value.Integer(n) }
+
+/// Why `src` doesn't decode, or `.None` if it does.
+priv fn decode_error(src: [u8]) -> Option<Error> {
+    try { let _ = decode(src)?; .None } catch { e => .Some(e) }
+}
+
+/// Feeds `src` in pieces of `step` bytes and collects every value.
+priv fn decode_in_steps(src: [u8], step: u64) -> Vec<Value> fails { Error } {
+    let d = Decoder.new()
+    let out: Vec<Value> = []
+    let at: u64 = 0
+    while at < src.len() {
+        let end: u64 = std.num.min(at + step, src.len())
+        d.feed(src[at..end])
+        while d.next()? is .Some(v) { out.push(move v) }
+        at = end
+    }
+    assert d.is_idle()
+    out
+}
+
+test "decodes RESP2 values" {
+    assert decode(b"+OK\r\n")? == simple("OK")
+    assert decode(b"-ERR no\r\n")? == Value.Error(std.bytes.of_str("ERR no"))
+    assert decode(b":48293\r\n")? == int(48293)
+    assert decode(b"$5\r\nhello\r\n")? == bulk("hello")
+    assert decode(b"$0\r\n\r\n")? == bulk("")
+    assert decode(b"$-1\r\n")? == Value.NullBulk
+    assert decode(b"*-1\r\n")? == Value.NullArray
+    assert decode(b"*0\r\n")? == Value.Array([])
+    assert decode(b"*2\r\n$5\r\nhello\r\n$5\r\nworld\r\n")? == Value.Array([bulk("hello"), bulk("world")])
+    assert decode(b"*5\r\n:1\r\n:2\r\n:3\r\n:4\r\n$5\r\nhello\r\n")? == Value.Array([int(1), int(2), int(3), int(4), bulk("hello")])
+    assert decode(b"*3\r\n$5\r\nhello\r\n$-1\r\n$5\r\nworld\r\n")? == Value.Array([bulk("hello"), Value.NullBulk, bulk("world")])
+}
+
+test "decodes nested arrays" {
+    let got = decode(b"*2\r\n*3\r\n:1\r\n:2\r\n:3\r\n*2\r\n+Hello\r\n-World\r\n")?
+    assert got == Value.Array([
+        Value.Array([int(1), int(2), int(3)]),
+        Value.Array([simple("Hello"), Value.Error(std.bytes.of_str("World"))]),
+    ])
+    assert decode(b"*2\r\n*0\r\n*1\r\n*0\r\n")? == Value.Array([Value.Array([]), Value.Array([Value.Array([])])])
+}
+
+test "decodes RESP3 values" {
+    assert decode(b"_\r\n")? == Value.Null
+    assert decode(b"#t\r\n")? == Value.Bool(true)
+    assert decode(b",1.23\r\n")? == Value.Double(1.23)
+    assert decode(b"(3492890328409238509324850943850943825024385\r\n")? == Value.BigNumber(std.bytes.of_str("3492890328409238509324850943850943825024385"))
+    assert decode(b"!21\r\nSYNTAX invalid syntax\r\n")? == Value.BulkError(std.bytes.of_str("SYNTAX invalid syntax"))
+    assert decode(b"=15\r\ntxt:Some string\r\n")? == Value.verbatim(b"txt", "Some string")
+    assert decode(b"%2\r\n+first\r\n:1\r\n+second\r\n:2\r\n")? == Value.Map([
+        Entry { key: simple("first"), value: int(1) },
+        Entry { key: simple("second"), value: int(2) },
+    ])
+    assert decode(b"~3\r\n+a\r\n+b\r\n+a\r\n")? == Value.Set([simple("a"), simple("b"), simple("a")])
+    assert decode(b">2\r\n+message\r\n$2\r\nhi\r\n")? == Value.Push([simple("message"), bulk("hi")])
+    assert decode(b"%0\r\n")? == Value.Map([])
+    assert decode(b"~0\r\n")? == Value.Set([])
+    assert decode(b">0\r\n")? == Value.Push([])
+}
+
+test "ties an attribute to the value after it" {
+    let got = decode(b"|1\r\n+key-popularity\r\n%2\r\n$1\r\na\r\n,0.1923\r\n$1\r\nb\r\n,0.0012\r\n*2\r\n:2039123\r\n:9543892\r\n")?
+    assert got.bare() == Value.Array([int(2039123), int(9543892)])
+    let .Some(attributes) = got.as_attributes() else { assert false; return }
+    assert attributes.len() == 1
+    assert attributes[0].key == simple("key-popularity")
+    let .Some(a) = attributes[0].value.get_view("a") else { assert false; return }
+    assert a.as_f64() == .Some(0.1923)
+}
+
+test "doesn't count an attribute as an item" {
+    let got = decode(b"*3\r\n:1\r\n:2\r\n|1\r\n+ttl\r\n:3600\r\n:3\r\n")?
+    assert got == Value.Array([
+        int(1),
+        int(2),
+        Value.Attributed { attributes: [Entry { key: simple("ttl"), value: int(3600) }], value: int(3) },
+    ])
+    let .Some(items) = got.as_items() else { assert false; return }
+    assert items[2].as_i64() == .Some(3)
+    // Attributes stack, and an empty one says nothing.
+    let twice = decode(b"|1\r\n+a\r\n:1\r\n|1\r\n+b\r\n:2\r\n|0\r\n:3\r\n")?
+    assert twice.as_i64() == .Some(3)
+    // One can describe a push, since that is still between replies.
+    assert decode(b"|1\r\n+a\r\n:1\r\n>1\r\n+m\r\n")?.is_push()
+}
+
+test "joins streamed strings" {
+    assert decode(b"$?\r\n;4\r\nHell\r\n;5\r\no wor\r\n;1\r\nd\r\n;0\r\n")? == bulk("Hello word")
+    assert decode(b"$?\r\n;0\r\n")? == bulk("")
+    assert decode(b"*2\r\n$?\r\n;1\r\na\r\n;0\r\n:1\r\n")? == Value.Array([bulk("a"), int(1)])
+}
+
+test "closes streamed aggregates" {
+    assert decode(b"*?\r\n:1\r\n:2\r\n:3\r\n.\r\n")? == Value.Array([int(1), int(2), int(3)])
+    assert decode(b"~?\r\n+a\r\n.\r\n")? == Value.Set([simple("a")])
+    assert decode(b"%?\r\n+a\r\n:1\r\n+b\r\n:2\r\n.\r\n")? == Value.Map([
+        Entry { key: simple("a"), value: int(1) },
+        Entry { key: simple("b"), value: int(2) },
+    ])
+    assert decode(b"*?\r\n.\r\n")? == Value.Array([])
+    assert decode(b"*?\r\n*?\r\n:1\r\n.\r\n*1\r\n:2\r\n.\r\n")? == Value.Array([Value.Array([int(1)]), Value.Array([int(2)])])
+}
+
+test "refuses what can't nest" {
+    assert decode_error(b".\r\n") == .Some(Error { kind: .UnexpectedEnd, at: 0 })
+    assert decode_error(b"*2\r\n:1\r\n.\r\n") == .Some(Error { kind: .UnexpectedEnd, at: 8 })
+    assert decode_error(b"*?\r\n|1\r\n+a\r\n:1\r\n.\r\n") == .Some(Error { kind: .UnexpectedEnd, at: 16 })
+    assert decode_error(b"%?\r\n+a\r\n.\r\n") == .Some(Error { kind: .MissingMapValue, at: 8 })
+    assert decode_error(b";1\r\na\r\n") == .Some(Error { kind: .BadChunk, at: 0 })
+    assert decode_error(b"$?\r\n:1\r\n") == .Some(Error { kind: .BadChunk, at: 4 })
+    assert decode_error(b"$?\r\n.\r\n") == .Some(Error { kind: .BadChunk, at: 4 })
+    assert decode_error(b"*1\r\n>1\r\n+a\r\n") == .Some(Error { kind: .NestedPush, at: 4 })
+    assert decode_error(b"|1\r\n+a\r\n>1\r\n+b\r\n:1\r\n") == .Some(Error { kind: .NestedPush, at: 8 })
+}
+
+test "one-shot decoding wants exactly one value" {
+    assert decode_error(b"") == .Some(Error { kind: .Incomplete, at: 0 })
+    assert decode_error(b"*2\r\n:1\r\n") == .Some(Error { kind: .Incomplete, at: 8 })
+    assert decode_error(b"|1\r\n+a\r\n:1\r\n") == .Some(Error { kind: .Incomplete, at: 12 })
+    assert decode_error(b":1\r\n:2\r\n") == .Some(Error { kind: .TrailingBytes, at: 4 })
+}
+
+test "decode_prefix moves only past whole values" {
+    let src = b":1\r\n*2\r\n:2\r\n:3\r\n*2\r\n:4\r\n"
+    let at: u64 = 0
+    assert decode_prefix(src, mut at)? == .Some(int(1))
+    assert at == 4
+    assert decode_prefix(src, mut at)? == .Some(Value.Array([int(2), int(3)]))
+    assert at == 16
+    assert decode_prefix(src, mut at)?.is_none()
+    assert at == 16
+}
+
+/// One stream with every type in it, pushes included.
+priv fn everything() -> [u8] {
+    b"+OK\r\n-ERR no\r\n:-12\r\n$5\r\nhello\r\n$-1\r\n*-1\r\n_\r\n#f\r\n,-1.5e-3\r\n(123456789012345678901234567890\r\n!3\r\nERR\r\n=5\r\ntxt:a\r\n*2\r\n*1\r\n:1\r\n$0\r\n\r\n%2\r\n+k\r\n~2\r\n:1\r\n:2\r\n:3\r\n%0\r\n>2\r\n+pubsub\r\n*0\r\n|1\r\n+ttl\r\n:9\r\n*2\r\n|1\r\n+x\r\n_\r\n:1\r\n:2\r\n$?\r\n;2\r\nab\r\n;1\r\nc\r\n;0\r\n*?\r\n%?\r\n+a\r\n*?\r\n.\r\n.\r\n.\r\n"
+}
+
+test "gives the same values however the stream is cut" {
+    let whole = decode_in_steps(everything(), 1000)?
+    assert whole.len() == 18
+    for step in 1..60 {
+        assert decode_in_steps(everything(), step)? == whole
+    }
+    // And with one cut at each offset.
+    let src = everything()
+    for cut in 0..src.len() {
+        let d = Decoder.new()
+        let got: Vec<Value> = []
+        d.feed(src[..cut])
+        while d.next()? is .Some(v) { got.push(move v) }
+        d.feed(src[cut..])
+        while d.next()? is .Some(v) { got.push(move v) }
+        assert got == whole
+    }
+}
+
+test "feed_with reads straight into the buffer" {
+    let d = Decoder.new()
+    let n = d.feed_with { buffer => buffer.push_str(":1\r\n:2\r\n"); 8 }
+    assert n == 8
+    assert d.buffered() == 8
+    assert d.next()? == .Some(int(1))
+    assert !d.is_idle()
+    assert d.next()? == .Some(int(2))
+    assert d.is_idle()
+}
+
+test "an error is final, with its offset in the stream" {
+    let d = Decoder.new()
+    // Enough values first for the buffer to drop its front.
+    for _ in 0..1000 {
+        d.feed(b"+OK\r\n")
+        assert d.next()?.is_some()
+    }
+    d.feed(b"?\r\n")
+    let want = Error { kind: .UnknownType { byte: '?' }, at: 5000 }
+    for _ in 0..2 {
+        let got = try { let _ = d.next()?; Option<Error>.None } catch { e => .Some(e) }
+        assert got == .Some(want)
+        d.feed(b"+OK\r\n")
+    }
+}
+
+test "an error stays, even when the bytes after it are fine" {
+    let d = Decoder.new()
+    d.feed(b"*1\r\n>1\r\n+a\r\n:1\r\n")
+    for _ in 0..3 {
+        let got = try { let _ = d.next()?; Option<Error>.None } catch { e => .Some(e) }
+        assert got == .Some(Error { kind: .NestedPush, at: 4 })
+    }
+}
+
+test "keeps its buffer small on a long stream" {
+    let d = Decoder.new()
+    let chunk: Vec<u8> = []
+    for _ in 0..100 { chunk.push_bytes(b"$5\r\nhello\r\n") }
+    // An odd piece length leaves a partial value at the end of nearly every feed.
+    for _ in 0..200 {
+        for at in 0..(chunk.len() / 100) {
+            d.feed(chunk[at * 100..(at + 1) * 100])
+            while d.next()?.is_some() {}
+            assert d.buffer.len() <= 400
+        }
+    }
+}
+
+/// An integer inside `depth` arrays of one item.
+priv fn nested(depth: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..depth { out.push_bytes(b"*1\r\n") }
+    out.push_bytes(b":1\r\n")
+    out
+}
+
+test "limits how deep values nest" {
+    let _ = decode(nested(128))?
+    assert decode_error(nested(129)) == .Some(Error { kind: .TooDeep, at: 512 })
+    assert decode_error(nested(100000)) == .Some(Error { kind: .TooDeep, at: 512 })
+}
+
+priv fn small_error(src: str) -> Option<Error> {
+    let at: u64 = 0
+    let limits = Limits { max_bulk_len: 4, max_elements: 2 }
+    try { let _ = decode_prefix_with(src, mut at, limits)?; .None } catch { e => .Some(e) }
+}
+
+test "limits streams as they grow" {
+    assert small_error("$?\r\n;4\r\nabcd\r\n;0\r\n").is_none()
+    assert small_error("$?\r\n;3\r\nabc\r\n;2\r\nde\r\n") == .Some(Error { kind: .BulkTooLong, at: 13 })
+    assert small_error("*?\r\n:1\r\n:2\r\n.\r\n").is_none()
+    assert small_error("*?\r\n:1\r\n:2\r\n:3\r\n") == .Some(Error { kind: .TooManyElements, at: 12 })
+    assert small_error("%?\r\n:1\r\n:2\r\n:3\r\n:4\r\n:5\r\n:6\r\n") == .Some(Error { kind: .TooManyElements, at: 24 })
+}
+
+test "a huge claimed length costs no memory" {
+    let before: u64 = std.perf.heap_bytes()
+    for header in ["*4294967295\r\n", "%4294967295\r\n", "$536870912\r\n", "*4294967295\r\n*4294967295\r\n*4294967295\r\n:1\r\n"] {
+        let d = Decoder.new()
+        d.feed(header)
+        assert d.next()?.is_none()
+    }
+    assert std.perf.heap_bytes() - before < 4096
+}
+
+test "nested claims don't each reserve room for the whole input" {
+    let src: Vec<u8> = []
+    for _ in 0..120 { src.push_bytes(b"*4294967295\r\n") }
+    src.push_bytes(b"$400000\r\n")
+    src.push_bytes(Vec.filled<u8>(300000, 'x'))
+    let before: u64 = std.perf.heap_bytes()
+    let at: u64 = 0
+    assert decode_prefix(src, mut at)?.is_none()
+    assert std.perf.heap_bytes() - before < 8000000
+}

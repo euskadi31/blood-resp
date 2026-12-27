@@ -1,0 +1,196 @@
+namespace resp
+
+/// Any RESP2 or RESP3 value, owning its bytes. Payloads are `Vec<u8>` and not `str`, because the
+/// protocol promises no encoding, not even for errors.
+///
+/// `==` compares field by field, so `NaN` differs from itself and the three nulls differ from one
+/// another. Use [[resp.Value.is_null]] when the kind of null doesn't matter.
+@derive(Eq)
+pub enum Value {
+    /// `+`, a short status such as `OK`
+    Simple { text: Vec<u8> },
+    /// `-`, such as `ERR unknown command`
+    Error { text: Vec<u8> },
+    /// `:`
+    Integer { value: i64 },
+    /// `$`, the usual binary-safe string
+    Bulk { data: Vec<u8> },
+    /// `$-1`, RESP2's null string
+    NullBulk,
+    /// `*-1`, RESP2's null array
+    NullArray,
+    /// `_`, RESP3's only null
+    Null,
+    /// `#`
+    Bool { value: bool },
+    /// `,`
+    Double { value: f64 },
+    /// `(`, decimal digits after an optional sign; see [[resp.Value.as_big_int]]
+    BigNumber { digits: Vec<u8> },
+    /// `!`, an error that may hold any bytes
+    BulkError { text: Vec<u8> },
+    /// `=`, text to show as is: its three-byte format, a colon, and the text, as sent. See
+    /// [[resp.Value.verbatim]] and [[resp.Value.verbatim_format]].
+    Verbatim { data: Vec<u8> },
+    /// `*`
+    Array { items: Vec<Value> },
+    /// `~`, in the order received. The protocol allows duplicates, and they are kept.
+    Set { items: Vec<Value> },
+    /// `>`, out-of-band data. Its first item names what it is, such as `message`.
+    Push { items: Vec<Value> },
+    /// `%`, in the order received, duplicate keys included
+    Map { entries: Vec<Entry> },
+    /// `|`, a value with metadata that isn't part of the reply
+    Attributed { attributes: Vec<Entry>, value: Value },
+}
+
+/// One key of a map or an attribute, and its value. Both can be any type.
+@derive(Eq)
+pub struct Entry { pub key: Value, pub value: Value }
+
+/// A bulk string holding a copy of `data`; a `str` works too.
+pub fn Value.from_bytes(data: [u8]) -> Value { Value.Bulk(data.to_vec()) }
+
+/// A verbatim string holding a copy of `text`; the usual formats are `b"txt"` and `b"mkd"`.
+pub fn Value.verbatim(format: [u8; 3], text: [u8]) -> Value {
+    let data: Vec<u8> = Vec.with_capacity<u8>(4 + text.len())
+    data.push_bytes(format)
+    data.push_byte(':')
+    data.push_bytes(text)
+    Value.Verbatim(move data)
+}
+
+/// The value without its attributes, if it has any.
+pub fn Value.bare(v: Value) -> view Value {
+    let inner: view Value = v
+    while inner is .Attributed { value, .. } { inner = value }
+    inner
+}
+
+/// Whether this is one of the three nulls.
+pub fn Value.is_null(v: Value) -> bool { v.bare() is .Null | .NullBulk | .NullArray }
+
+pub fn Value.is_error(v: Value) -> bool { v.bare() is .Error { .. } | .BulkError { .. } }
+
+pub fn Value.is_push(v: Value) -> bool { v.bare() is .Push { .. } }
+
+/// The bytes of any string, simple, bulk or verbatim. An error isn't one.
+pub fn Value.as_bytes(v: Value) -> Option<[u8]> {
+    match v.bare() {
+        .Simple { text } => .Some(text.view_of()),
+        .Bulk { data } => .Some(data.view_of()),
+        .Verbatim { data } if data.len() >= 4 => .Some(data[4..]),
+        _ => .None,
+    }
+}
+
+/// The format of a verbatim string, such as `txt`.
+pub fn Value.verbatim_format(v: Value) -> Option<[u8]> {
+    match v.bare() {
+        .Verbatim { data } if data.len() >= 4 => .Some(data[..3]),
+        _ => .None,
+    }
+}
+
+/// A copy of a string's text, or `.None` if this isn't a string or isn't UTF-8.
+pub fn Value.to_text(v: Value) -> Option<str> {
+    let .Some(data) = v.as_bytes() else { return .None }
+    try { .Some(std.text.from_utf8_slice(data)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// The message of either kind of error.
+pub fn Value.as_error(v: Value) -> Option<[u8]> {
+    match v.bare() {
+        .Error { text } | .BulkError { text } => .Some(text.view_of()),
+        _ => .None,
+    }
+}
+
+/// An error's first word, such as `WRONGTYPE`, when it is all upper case. Empty when it isn't.
+pub fn Value.error_code(v: Value) -> Option<[u8]> {
+    let .Some(text) = v.as_error() else { return .None }
+    let i: u64 = 0
+    while i < text.len() && text[i] != ' ' && text[i] != '\n' {
+        if text[i] >= 'a' && text[i] <= 'z' { return .Some(text[0..0]) }
+        i += 1
+    }
+    .Some(text[0..i])
+}
+
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    if v.bare() is .Integer(value) { .Some(value) } else { .None }
+}
+
+/// A boolean, or the integers 0 and 1 that stand for one in RESP2.
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v.bare() {
+        .Bool { value } => .Some(value),
+        .Integer { value } if value == 0 || value == 1 => .Some(value == 1),
+        _ => .None,
+    }
+}
+
+/// A double, or the string that stands for one in RESP2.
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    if v.bare() is .Double(value) { return .Some(value) }
+    let .Some(data) = v.as_bytes() else { return .None }
+    parse_double(data)
+}
+
+/// A big number or an integer. `.None` for anything else.
+pub fn Value.as_big_int(v: Value) -> Option<std.bigint.BigInt> {
+    match v.bare() {
+        .Integer { value } => .Some(std.bigint.BigInt.from_i64(value)),
+        .BigNumber { digits } => {
+            let unsigned: u64 = if digits.len() > 0 && digits[0] == '+' { 1 } else { 0 }
+            try {
+                .Some(std.bigint.BigInt.parse(std.text.from_utf8_slice(digits.view_of()[unsigned..])?)?)
+            } catch { std.Malformed { .. } => .None }
+        },
+        _ => .None,
+    }
+}
+
+/// The items of an array, a set or a push.
+pub fn Value.as_items(v: Value) -> Option<[Value]> {
+    match v.bare() {
+        .Array { items } | .Set { items } | .Push { items } => .Some(items.view_of()),
+        _ => .None,
+    }
+}
+
+/// The entries of a map.
+pub fn Value.as_entries(v: Value) -> Option<[Entry]> {
+    if v.bare() is .Map(entries) { .Some(entries.view_of()) } else { .None }
+}
+
+/// The metadata sent ahead of this value. Few replies have any.
+pub fn Value.as_attributes(v: Value) -> Option<[Entry]> {
+    if v is .Attributed { attributes, .. } { .Some(attributes.view_of()) } else { .None }
+}
+
+/// The value under a string key, in a map or in the flat `key, value, ...` array that stands for
+/// one in RESP2. With duplicate keys, the first wins.
+pub fn Value.get_view(v: Value, key: [u8]) -> Option<view Value> from { v } {
+    match v.bare() {
+        .Map { entries } => {
+            for i in 0..entries.len() {
+                if is_text(entries[i].key, key) { return .Some(entries[i].value) }
+            }
+            .None
+        },
+        .Array { items } => {
+            let i: u64 = 0
+            while i + 1 < items.len() {
+                if is_text(items[i], key) { return .Some(items[i + 1]) }
+                i += 2
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn is_text(v: Value, want: [u8]) -> bool {
+    if v.as_bytes() is .Some(data) { std.bytes.eq(data, want) } else { false }
+}

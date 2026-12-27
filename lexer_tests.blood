@@ -1,0 +1,186 @@
+namespace resp
+
+/// The token's text form, to compare tokens (which hold views) in one line.
+priv fn token_text(t: Token) -> str {
+    match t {
+        .Simple { text } => "simple ${std.text.from_utf8_lossy(text)}",
+        .Error { text } => "error ${std.text.from_utf8_lossy(text)}",
+        .Integer { value } => "integer $value",
+        .Bulk { data } => "bulk ${std.text.from_utf8_lossy(data)}",
+        .NullBulk => "null bulk",
+        .NullArray => "null array",
+        .Null => "null",
+        .Bool { value } => "bool $value",
+        .Double { value } => "double $value",
+        .BigNumber { digits } => "big ${std.text.from_utf8_lossy(digits)}",
+        .BulkError { text } => "bulk error ${std.text.from_utf8_lossy(text)}",
+        .Verbatim { data } => "verbatim ${std.text.from_utf8_lossy(verbatim_format(data))} ${std.text.from_utf8_lossy(verbatim_text(data))}",
+        .Array { len } => "array $len",
+        .Set { len } => "set $len",
+        .Push { len } => "push $len",
+        .Map { len } => "map $len",
+        .Attribute { len } => "attribute $len",
+        .BulkStream => "bulk stream",
+        .Chunk { data } => "chunk ${std.text.from_utf8_lossy(data)}",
+        .ArrayStream => "array stream",
+        .SetStream => "set stream",
+        .MapStream => "map stream",
+        .End => "end",
+    }
+}
+
+/// Every token of `src`, or the error that stopped it, joined with `; `.
+priv fn lex_all(src: [u8]) -> str {
+    let l = Lexer.new(src)
+    let out: Vec<str> = []
+    while true {
+        let next = try l.next()
+        match next {
+            .Ok(.Some(t)) => out.push(token_text(t)),
+            .Ok(.None) => { if l.offset() < src.len() { out.push("incomplete") }; break },
+            .Err(e) => { out.push("${e.kind} at ${e.at}"); break },
+        }
+    }
+    std.text.join(out, "; ")
+}
+
+test "lexes every RESP2 type of the specification" {
+    assert lex_all(b"+OK\r\n") == "simple OK"
+    assert lex_all(b"-ERR unknown command 'asdf'\r\n") == "error ERR unknown command 'asdf'"
+    assert lex_all(b":0\r\n:1000\r\n:-7\r\n:+7\r\n") == "integer 0; integer 1000; integer -7; integer 7"
+    assert lex_all(b"$5\r\nhello\r\n$0\r\n\r\n") == "bulk hello; bulk "
+    assert lex_all(b"$-1\r\n*-1\r\n") == "null bulk; null array"
+    assert lex_all(b"*2\r\n$5\r\nhello\r\n$5\r\nworld\r\n") == "array 2; bulk hello; bulk world"
+}
+
+test "lexes every RESP3 type of the specification" {
+    assert lex_all(b"_\r\n#t\r\n#f\r\n") == "null; bool true; bool false"
+    assert lex_all(b",1.23\r\n,10\r\n,-1.5e3\r\n,2E-2\r\n") == "double 1.23; double 10.0; double -1500.0; double 0.02"
+    assert lex_all(b"(3492890328409238509324850943850943825024385\r\n(-12\r\n") == "big 3492890328409238509324850943850943825024385; big -12"
+    assert lex_all(b"!21\r\nSYNTAX invalid syntax\r\n") == "bulk error SYNTAX invalid syntax"
+    assert lex_all(b"=15\r\ntxt:Some string\r\n") == "verbatim txt Some string"
+    assert lex_all(b"%2\r\n~3\r\n>4\r\n|1\r\n") == "map 2; set 3; push 4; attribute 1"
+    assert lex_all(b"$?\r\n;4\r\nHell\r\n;1\r\no\r\n;0\r\n") == "bulk stream; chunk Hell; chunk o; chunk "
+    assert lex_all(b"*?\r\n~?\r\n%?\r\n.\r\n") == "array stream; set stream; map stream; end"
+}
+
+test "keeps binary payloads as they are" {
+    let l = Lexer.new(b"$6\r\n\r\n\x00\xff\r\n\r\n")
+    let .Some(.Bulk { data }) = l.next()? else { assert false; return }
+    assert std.bytes.eq(data, b"\r\n\x00\xff\r\n")
+    assert l.offset() == 12
+}
+
+test "reads the whole integer range and nothing past it" {
+    assert lex_all(b":9223372036854775807\r\n") == "integer 9223372036854775807"
+    assert lex_all(b":-9223372036854775808\r\n") == "integer -9223372036854775808"
+    assert lex_all(b":000000000000000000000000000042\r\n") == "integer 42"
+    assert lex_all(b":9223372036854775808\r\n") == "Kind.BadInteger at 0"
+    for bad in [":\r\n", ":-\r\n", ":+-1\r\n", ":1a\r\n", ": 1\r\n", ":1.0\r\n"] {
+        assert lex_all(bad) == "Kind.BadInteger at 0"
+    }
+}
+
+test "reads infinities and every NaN that Redis has sent" {
+    assert lex_all(b",inf\r\n,-inf\r\n") == "double inf; double -inf"
+    for nan in [",nan\r\n", ",-nan\r\n", ",NAN\r\n", ",nan(0x8000)\r\n"] {
+        let l = Lexer.new(nan)
+        let .Some(.Double { value }) = l.next()? else { assert false; return }
+        assert std.f64.is_nan(value)
+    }
+}
+
+test "refuses doubles outside the grammar" {
+    for bad in [",\r\n", ",.5\r\n", ",5.\r\n", ",1e\r\n", ",1e+\r\n", ",infinity\r\n", ",+inf\r\n", ",Inf\r\n", ",0x10\r\n", ",1 \r\n", ",--1\r\n", ",nan(\r\n"] {
+        assert lex_all(bad) == "Kind.BadDouble at 0"
+    }
+}
+
+test "refuses malformed scalars" {
+    assert lex_all(b"_x\r\n") == "Kind.BadNull at 0"
+    for bad in ["#\r\n", "#T\r\n", "#true\r\n"] { assert lex_all(bad) == "Kind.BadBoolean at 0" }
+    for bad in ["(\r\n", "(-\r\n", "(1.5\r\n", "(12a\r\n"] { assert lex_all(bad) == "Kind.BadBigNumber at 0" }
+    for bad in ["=3\r\ntxt\r\n", "=4\r\ntext\r\n", "=0\r\n\r\n"] { assert lex_all(bad) == "Kind.BadVerbatim at 0" }
+}
+
+test "refuses malformed lengths" {
+    for bad in ["$-2\r\n", "$+5\r\n", "$\r\n", "$5x\r\n", "*-2\r\n", "*x\r\n", "~-1\r\n", "%-1\r\n", ">-1\r\n", ">?\r\n", "|-1\r\n", "|?\r\n", "!-1\r\n", "!?\r\n", "=-1\r\n", ";-1\r\n", ";?\r\n", "$99999999999999999999999\r\n"] {
+        assert lex_all(bad) == "Kind.BadLength at 0"
+    }
+}
+
+test "says where a line ending is wrong" {
+    assert lex_all(b"+OK\n") == "Kind.BadLineEnding at 3"
+    assert lex_all(b"+a\rb\r\n") == "Kind.BadLineEnding at 2"
+    assert lex_all(b"+a\nb\r\n") == "Kind.BadLineEnding at 2"
+    assert lex_all(b":1\rx") == "Kind.BadLineEnding at 2"
+    assert lex_all(b"$1\rx") == "Kind.BadLineEnding at 2"
+    assert lex_all(b"$2\r\nabcd\r\n") == "Kind.BadLineEnding at 6"
+    // Wrong already, before the byte that would be LF arrives.
+    assert lex_all(b"$2\r\nabc") == "Kind.BadLineEnding at 6"
+}
+
+test "names the byte that is no type" {
+    let l = Lexer.new(b":1\r\n?\r\n")
+    assert l.next()?.is_some()
+    let failure = try { let _ = l.next()?; Option<Error>.None } catch { e => .Some(e) }
+    assert failure == .Some(Error { kind: .UnknownType { byte: '?' }, at: 4 })
+}
+
+test "waits for the rest at every cut" {
+    let whole = ["+OK\r\n", "-ERR no\r\n", ":-1234\r\n", "$5\r\nhello\r\n", "$-1\r\n", "*-1\r\n", "*12\r\n", "_\r\n", "#t\r\n", ",1.5e10\r\n", "(123\r\n", "!3\r\nERR\r\n", "=5\r\ntxt:a\r\n", "%1\r\n", "~1\r\n", ">1\r\n", "|1\r\n", "$?\r\n", ";1\r\na\r\n", ";0\r\n", ".\r\n"]
+    for frame in whole {
+        let src: [u8] = frame
+        for cut in 0..src.len() {
+            let l = Lexer.new(src[..cut])
+            assert l.next()?.is_none()
+            assert l.offset() == 0
+        }
+        let l = Lexer.new(src)
+        assert l.next()?.is_some()
+        assert l.offset() == src.len()
+    }
+}
+
+test "finds a line ending at any distance" {
+    // Around the 16-byte blocks that the scan reads.
+    for len in 0..70 {
+        let src: Vec<u8> = ['+']
+        for _ in 0..len { src.push('a') }
+        src.push_bytes(b"\r\n")
+        let l = Lexer.new(src)
+        let .Some(.Simple { text }) = l.next()? else { assert false; return }
+        assert text.len() == len
+    }
+}
+
+priv fn limited(src: str, limits: Limits) -> str {
+    let l = Lexer.new(src).with_limits(limits)
+    match try l.next() {
+        .Ok(t) => if t.is_some() { "ok" } else { "more" },
+        .Err(e) => "${e.kind}",
+    }
+}
+
+test "holds to its limits" {
+    let small = Limits { max_bulk_len: 4, max_line_len: 6, max_elements: 3 }
+    assert limited("$4\r\nabcd\r\n", small) == "ok"
+    assert limited("$5\r\n", small) == "Kind.BulkTooLong"
+    assert limited("!5\r\n", small) == "Kind.BulkTooLong"
+    assert limited(";5\r\n", small) == "Kind.BulkTooLong"
+    assert limited("+abcdef\r\n", small) == "ok"
+    assert limited("+abcdefg", small) == "Kind.LineTooLong"
+    assert limited("*3\r\n", small) == "ok"
+    for bad in ["*4\r\n", "~4\r\n", "%4\r\n", ">4\r\n", "|4\r\n"] { assert limited(bad, small) == "Kind.TooManyElements" }
+}
+
+test "never allocates" {
+    let src = b"*4\r\n$5\r\nhello\r\n:42\r\n,1.5\r\n+OK\r\n"
+    let l = Lexer.new(src)
+    let before: u64 = std.perf.heap_allocs()
+    let count: u64 = 0
+    while l.next()?.is_some() { count += 1 }
+    let after: u64 = std.perf.heap_allocs()
+    assert count == 5
+    assert after == before
+}

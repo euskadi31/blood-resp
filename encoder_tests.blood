@@ -1,0 +1,180 @@
+namespace resp
+
+priv fn text_of(v: Value, protocol: Protocol) -> str { std.text.from_utf8_lossy(encode(v, protocol)) }
+
+priv fn both(v: Value) -> (str, str) { (text_of(v, .Resp2), text_of(v, .Resp3)) }
+
+test "types of RESP2 are the same in both versions" {
+    assert both(Value.Simple(std.bytes.of_str("OK"))) == ("+OK\r\n", "+OK\r\n")
+    assert both(Value.Error(std.bytes.of_str("ERR no"))) == ("-ERR no\r\n", "-ERR no\r\n")
+    assert both(Value.Integer(std.i64.MIN)) == (":-9223372036854775808\r\n", ":-9223372036854775808\r\n")
+    assert both(Value.from_bytes("hello")) == ("$5\r\nhello\r\n", "$5\r\nhello\r\n")
+    assert both(Value.from_bytes("")) == ("$0\r\n\r\n", "$0\r\n\r\n")
+    assert both(Value.Array([])) == ("*0\r\n", "*0\r\n")
+    assert both(Value.Array([Value.Integer(1), Value.from_bytes("a")])) == ("*2\r\n:1\r\n$1\r\na\r\n", "*2\r\n:1\r\n$1\r\na\r\n")
+}
+
+test "RESP2 gets a substitute for each type of RESP3" {
+    assert both(Value.Null) == ("$-1\r\n", "_\r\n")
+    assert both(Value.NullBulk) == ("$-1\r\n", "_\r\n")
+    assert both(Value.NullArray) == ("*-1\r\n", "_\r\n")
+    assert both(Value.Bool(true)) == (":1\r\n", "#t\r\n")
+    assert both(Value.Bool(false)) == (":0\r\n", "#f\r\n")
+    assert both(Value.Double(1.5)) == ("$3\r\n1.5\r\n", ",1.5\r\n")
+    assert both(Value.BigNumber(std.bytes.of_str("-123"))) == ("$4\r\n-123\r\n", "(-123\r\n")
+    assert both(Value.BulkError(std.bytes.of_str("ERR no"))) == ("-ERR no\r\n", "!6\r\nERR no\r\n")
+    assert both(Value.verbatim(b"txt", "hi")) == ("$2\r\nhi\r\n", "=6\r\ntxt:hi\r\n")
+    assert both(Value.Set([Value.Integer(1)])) == ("*1\r\n:1\r\n", "~1\r\n:1\r\n")
+    assert both(Value.Push([Value.Integer(1)])) == ("*1\r\n:1\r\n", ">1\r\n:1\r\n")
+    let map = Value.Map([Entry { key: Value.Integer(1), value: Value.Integer(2) }])
+    assert both(map) == ("*2\r\n:1\r\n:2\r\n", "%1\r\n:1\r\n:2\r\n")
+    let described = Value.Attributed {
+        attributes: [Entry { key: Value.Integer(1), value: Value.Integer(2) }],
+        value: Value.Integer(3),
+    }
+    assert both(described) == (":3\r\n", "|1\r\n:1\r\n:2\r\n:3\r\n")
+}
+
+test "doubles read back exactly" {
+    let cases = [0.0f64, -0.0, 1.0, 10.0, 0.1, 1.0e16, 1.0e-7, 1.7976931348623157e308, 5.0e-324, -2.2250738585072014e-308, 123456789.125]
+    for x in cases {
+        let .Double { value } = decode(encode(Value.Double(x), .Resp3))? else { assert false; return }
+        assert value.to_bits() == x.to_bits()
+    }
+    assert text_of(Value.Double(std.f64.INFINITY), .Resp3) == ",inf\r\n"
+    assert text_of(Value.Double(std.f64.NEG_INFINITY), .Resp3) == ",-inf\r\n"
+    assert text_of(Value.Double(std.f64.NAN), .Resp3) == ",nan\r\n"
+    assert text_of(Value.Double(0.0 - std.f64.NAN), .Resp3) == ",nan\r\n"
+}
+
+test "text can't break the framing" {
+    let evil = "a\r\n+injected"
+    assert both(Value.Simple(std.bytes.of_str(evil))) == ("$12\r\na\r\n+injected\r\n", "$12\r\na\r\n+injected\r\n")
+    assert both(Value.Error(std.bytes.of_str(evil))) == ("-a  +injected\r\n", "!12\r\na\r\n+injected\r\n")
+    assert both(Value.BulkError(std.bytes.of_str(evil))) == ("-a  +injected\r\n", "!12\r\na\r\n+injected\r\n")
+    assert text_of(Value.BigNumber(std.bytes.of_str("1\r\n+x")), .Resp3) == "$5\r\n1\r\n+x\r\n"
+    assert text_of(Value.Verbatim(std.bytes.of_str("bad")), .Resp3) == "$3\r\nbad\r\n"
+}
+
+test "an encoder writes replies piece by piece" {
+    let e = Encoder.new(.Resp3)
+    e.map(2)
+    e.simple("proto")
+    e.integer(3)
+    e.simple("modules")
+    e.array(0)
+    assert decode(e.view_of())?.get_view("proto") is .Some(_)
+    e.clear()
+    e.stream_bulk()
+    e.chunk("Hel")
+    e.chunk("")
+    e.chunk("lo")
+    e.end_bulk()
+    assert decode(e.view_of())? == Value.from_bytes("Hello")
+    e.clear()
+    e.stream_map()
+    e.bulk("k")
+    e.stream_array()
+    e.null()
+    e.end()
+    e.end()
+    assert std.bytes.eq(e.view_of(), b"%?\r\n$1\r\nk\r\n*?\r\n_\r\n.\r\n.\r\n")
+    e.clear()
+    e.set_protocol(.Resp2)
+    assert e.protocol() == .Resp2
+    assert !e.attribute(1)
+    assert e.view_of().len() == 0
+}
+
+/// A random value at most `depth` deep. RESP3 only: the RESP2 nulls don't survive encoding.
+priv fn random_value(mut seed: u64, depth: u64) -> Value {
+    let kinds: u64 = if depth == 0 { 9 } else { 14 }
+    match draw(mut seed) % kinds {
+        0 => Value.Simple(random_text(mut seed)),
+        1 => Value.Error(random_text(mut seed)),
+        2 => Value.Integer(draw(mut seed).to_i64() >> (draw(mut seed) % 64).to_i64()),
+        3 => Value.Bulk(random_bytes(mut seed)),
+        4 => Value.Null,
+        5 => Value.Bool(draw(mut seed) % 2 == 0),
+        6 => {
+            let x: f64 = std.f64.from_bits(draw(mut seed))
+            Value.Double(if std.f64.is_nan(x) { 0.5 } else { x })
+        },
+        7 => Value.BigNumber(std.bytes.of_str("-${draw(mut seed)}${draw(mut seed)}")),
+        8 => if draw(mut seed) % 2 == 0 { Value.BulkError(random_bytes(mut seed)) } else { Value.verbatim(b"mkd", random_bytes(mut seed)) },
+        9 => Value.Array(random_items(mut seed, depth - 1)),
+        10 => Value.Set(random_items(mut seed, depth - 1)),
+        11 | 12 => Value.Map(random_entries(mut seed, depth - 1, 0)),
+        _ => Value.Attributed {
+            attributes: random_entries(mut seed, depth - 1, 1),
+            value: random_value(mut seed, depth - 1),
+        },
+    }
+}
+
+/// splitmix64
+@overflow(wrap)
+priv fn draw(mut seed: u64) -> u64 {
+    seed += 0x9e3779b97f4a7c15
+    let z: u64 = seed
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+priv fn random_bytes(mut seed: u64) -> Vec<u8> {
+    let len: u64 = draw(mut seed) % 40
+    [draw(mut seed).to_u8() for _ in 0..len]
+}
+
+priv fn random_text(mut seed: u64) -> Vec<u8> {
+    let len: u64 = draw(mut seed) % 40
+    [' ' + (draw(mut seed) % 95).to_u8() for _ in 0..len]
+}
+
+priv fn random_items(mut seed: u64, depth: u64) -> Vec<Value> {
+    let len: u64 = draw(mut seed) % 5
+    [random_value(mut seed, depth) for _ in 0..len]
+}
+
+priv fn random_entries(mut seed: u64, depth: u64, least: u64) -> Vec<Entry> {
+    let len: u64 = least + draw(mut seed) % 4
+    [Entry { key: random_value(mut seed, 0), value: random_value(mut seed, depth) } for _ in 0..len]
+}
+
+test "random values survive a round trip" (seed: u64) {
+    let s: u64 = seed
+    for _ in 0..500 {
+        let v = random_value(mut s, 4)
+        let bytes = encode(v, .Resp3)
+        assert decode(bytes)? == v
+        // The RESP2 form drops types, but it must stay whole and be stable.
+        let old = encode(v, .Resp2)
+        assert encode(decode(old)?, .Resp2) == old
+    }
+}
+
+test "damaged input fails or waits, and never traps" (seed: u64) {
+    let s: u64 = seed + 1000
+    for _ in 0..500 {
+        let bytes = encode(random_value(mut s, 4), .Resp3)
+        for _ in 0..4 {
+            let at: u64 = draw(mut s) % bytes.len()
+            // Bytes that mean something to the protocol do more damage than random ones.
+            let marks: [u8] = b"$*%~>|;.?:-+,(!=_#\r\n0129"
+            bytes[at] = if draw(mut s) % 4 == 0 { draw(mut s).to_u8() } else { marks[draw(mut s) % marks.len()] }
+        }
+        let whole = try { decode(bytes)?; true } catch { Error { at, .. } => { assert at <= bytes.len(); false } }
+        // Cutting the stream changes neither the verdict nor the offset of the error.
+        let d = Decoder.new()
+        let fed: u64 = 0
+        let failed: bool = false
+        while fed < bytes.len() && !failed {
+            let end: u64 = std.num.min(fed + 1 + draw(mut s) % 9, bytes.len())
+            d.feed(bytes[fed..end])
+            fed = end
+            failed = try { while d.next()?.is_some() {}; false } catch { Error { at, .. } => { assert at <= bytes.len(); true } }
+        }
+        if whole { assert !failed }
+    }
+}
