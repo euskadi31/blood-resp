@@ -1,0 +1,9 @@
+namespace resp
+
+pub fn greet() -> str {
+    "hello from resp\n"
+}
+
+test "greets" {
+    assert greet() == "hello from resp\n"
+}
