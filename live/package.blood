@@ -1,0 +1,5 @@
+Package {
+    name: "resp-live"
+    entry: "resp_live.main"
+    deps: [Dep { name: "resp" }]
+}

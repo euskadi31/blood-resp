@@ -1,0 +1,97 @@
+[package]
+name = "resp-bench"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+bytes = "1.12.2"
+mimalloc = { version = "3.7.3", optional = true }
+redis = { version = "1.8.5", default-features = false }
+redis-protocol = { version = "6.0.0", default-features = false, features = ["std", "resp2", "resp3", "bytes"] }
+
+[features]
+mimalloc = ["dep:mimalloc"]
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# Strict Clippy lint set for production Rust.
+#
+# Source: Evan Schwartz, "Your Clippy config should be stricter" (April 2026),
+# https://emschwartz.me/your-clippy-config-should-be-stricter/
+# Deviation: `expect_used` is enabled (the article lists it as optional).
+#
+# Single crate: append this table to Cargo.toml as-is.
+# Workspace:    rename the header to [workspace.lints.clippy] in the root
+#               Cargo.toml, and give every member `[lints] workspace = true`.
+#
+# Level is "warn" so local iteration is never blocked; the commit gate and CI
+# run `cargo clippy ... -- -D warnings`, which turns every warning into an error.
+#
+# Optional, deliberately left off (noisy, judgment calls in the article):
+# arithmetic_side_effects = "warn"
+# cast_possible_truncation = "warn"
+# cast_possible_wrap = "warn"
+# cast_precision_loss = "warn"
+
+[lints.clippy]
+# --- Don't panic ---
+string_slice = "warn"
+indexing_slicing = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+unreachable = "warn"
+get_unwrap = "warn"
+unwrap_in_result = "warn"
+unchecked_time_subtraction = "warn"
+panic_in_result_fn = "warn"
+
+# --- Don't fail silently ---
+let_underscore_future = "warn"
+let_underscore_must_use = "warn"
+unused_result_ok = "warn"
+map_err_ignore = "warn"
+assertions_on_result_states = "warn"
+
+# --- Async ---
+await_holding_lock = "warn"
+await_holding_refcell_ref = "warn"
+if_let_mutex = "warn"
+large_futures = "warn"
+
+# --- Memory and unsafe ---
+mem_forget = "warn"
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+unnecessary_safety_doc = "warn"
+unnecessary_safety_comment = "warn"
+
+# --- Numeric correctness ---
+float_cmp = "warn"
+float_cmp_const = "warn"
+lossy_float_literal = "warn"
+cast_sign_loss = "warn"
+invalid_upcast_comparisons = "warn"
+
+# --- Easy-to-avoid mistakes ---
+rc_mutex = "warn"
+debug_assert_with_mut_call = "warn"
+iter_not_returning_iterator = "warn"
+expl_impl_clone_on_copy = "warn"
+infallible_try_from = "warn"
+dbg_macro = "warn"
+
+# --- Suppression discipline ---
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
