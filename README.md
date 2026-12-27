@@ -3,7 +3,7 @@
 RESP, the [Redis serialization protocol](https://redis.io/docs/latest/develop/reference/protocol-spec/), for [Blood](https://github.com/anomalyco/blood): every type of RESP2 and RESP3, for clients and servers. It does no I/O, so it works with any socket or event loop.
 
 ```sh
-blood pkg add github:euskadi31/blood-resp@<tag or commit>
+blood pkg add github:euskadi31/blood-resp@<tag or commit> --name resp
 ```
 
 ## Use
